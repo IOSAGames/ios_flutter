@@ -16,10 +16,12 @@ flutter test
 
 ## 在 iOS 上运行
 
+用 Xcode 做真机测试时，打开 `ios/Runner.xcworkspace`，在顶部选择 `Runner-Device` 和已连接的 iPhone 或 iPad，按 ⌘R。这个 Scheme 的 Run 操作使用 Profile，Dart 代码在构建时预编译。需要 Flutter 热重载时，选择 `Runner` 和 iOS 模拟器。
+
 在有 Xcode 的 Mac 上，用 `flutter devices` 查看设备 ID，将它赋给 `IOS_DEVICE_ID`，并在当前 shell 中设置测试或生产环境的两个 Facebook 配置值。Runner 通过 Swift Package Manager 解析 FacebookCore 18.0.0。
 
 ```sh
-flutter run -d "$IOS_DEVICE_ID" \
+flutter run --profile -d "$IOS_DEVICE_ID" \
   --dart-define="FACEBOOK_APP_ID=$FACEBOOK_APP_ID" \
   --dart-define="FACEBOOK_CLIENT_TOKEN=$FACEBOOK_CLIENT_TOKEN"
 ```
