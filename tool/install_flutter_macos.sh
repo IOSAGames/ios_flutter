@@ -1,6 +1,6 @@
 #!/bin/bash
 # 用法：bash install_flutter_macos.sh [本地 Flutter 3.29.2 ZIP 的路径]
-# 省略参数时，在脚本所在目录查找对应芯片的官方 ZIP。
+# 省略参数时，优先使用脚本旁的官方文件名，也能识别目录中唯一一个改过名的 ZIP。
 set -euo pipefail
 
 fail() {
@@ -44,13 +44,13 @@ case "${SHELL:-/bin/zsh}" in
       if [[ -f "$candidate" ]]; then profile="$candidate"; break; fi
     done
     ;;
-  *) fail "此脚本支持 macOS 的 zsh 和 bash，你的登录 shell 是 $SHELL。" ;;
+  *) fail "此脚本支持 macOS 的 zsh 和 bash，你的登录 shell 是 ${SHELL}。" ;;
 esac
 
 mkdir -p "$sdk_parent"
 # 独占暂存目录，校验并解压成功后才将 SDK 移到最终位置。
 stage="$sdk_parent/.install-flutter-$version"
-mkdir "$stage" || fail "无法创建临时目录 $stage，请检查是否有另一份安装正在运行。"
+mkdir "$stage" || fail "无法创建临时目录 ${stage}，请检查是否有另一份安装正在运行。"
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
@@ -66,12 +66,22 @@ if [[ -e "$sdk" || -L "$sdk" ]]; then
     fail "已有目录 $sdk 中的 SDK 与本机芯片不匹配，请检查后重试。"
   printf '已找到 Flutter %s，复用现有安装。\n' "$version"
 else
+  if [[ $# -eq 0 && ! -e "$archive" ]]; then
+    single_zip=''
+    for candidate in "$script_dir"/*.[zZ][iI][pP]; do
+      [[ -f "$candidate" ]] || continue
+      [[ -z "$single_zip" ]] ||
+        fail "在 ${script_dir} 找到多个 ZIP。请把 Flutter SDK 的 ZIP 路径作为脚本参数。"
+      single_zip="$candidate"
+    done
+    archive="${single_zip:-$archive}"
+  fi
   [[ -f "$archive" && -r "$archive" ]] ||
-    fail "找不到可读的 ZIP：$archive。可将 ZIP 的实际路径作为脚本参数。"
+    fail "找不到可读的 ZIP：${archive}。请将 Flutter SDK 压缩包放在脚本旁，或把 ZIP 的实际路径作为脚本参数。"
   printf '正在校验 %s ...\n' "$archive"
   digest="$(shasum -a 256 < "$archive")"
   [[ "${digest%% *}" == "$expected" ]] ||
-    fail "ZIP 校验失败。本机对应的官方文件是 $filename，请检查版本、芯片和下载是否完整。"
+    fail "ZIP 校验失败。本机对应的官方文件是 ${filename}，请检查版本、芯片和下载是否完整。"
   printf '正在解压到 %s ...\n' "$sdk"
   ditto -x -k "$archive" "$stage"
   [[ -x "$stage/flutter/bin/flutter" && -x "$stage/flutter/bin/cache/dart-sdk/bin/dart" ]] ||

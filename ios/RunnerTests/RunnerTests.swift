@@ -13,6 +13,15 @@ class RunnerTests: XCTestCase {
   ]
 
   @MainActor
+  func testApplicationSceneHostsFlutter() throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first { $0.delegate is SceneDelegate })
+    let window = try XCTUnwrap((scene.delegate as? SceneDelegate)?.window)
+    XCTAssertTrue(window.windowScene === scene)
+    let root = try XCTUnwrap(window.rootViewController)
+    XCTAssertTrue(root.isKind(of: try XCTUnwrap(NSClassFromString("FlutterViewController"))))
+  }
+
+  @MainActor
   func testWebContentFitsTheSafeAreaAndCanRetryAFailedLoad() throws {
     let controller = WebViewController(url: try XCTUnwrap(URL(string: "about:blank")),
                                        settings: try XCTUnwrap(WebViewSettings(settings)))

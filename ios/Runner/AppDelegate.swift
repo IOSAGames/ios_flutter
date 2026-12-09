@@ -12,21 +12,22 @@ import FacebookCore
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     self.launchOptions = launchOptions
-    GeneratedPluginRegistrant.register(with: self)
-    if let controller = window?.rootViewController as? FlutterViewController {
-      let channel = FlutterMethodChannel(name: "ios_flutter/host", binaryMessenger: controller.binaryMessenger)
-      channel.setMethodCallHandler { [weak self] call, result in
-        guard let self = self else {
-          result(FlutterError(code: "host_unavailable", message: "Host is unavailable.", details: nil))
-          return
-        }
-        self.handle(call, result: result)
-      }
-    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
-  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+  fileprivate func registerHost(with controller: FlutterViewController) {
+    GeneratedPluginRegistrant.register(with: controller)
+    let channel = FlutterMethodChannel(name: "ios_flutter/host", binaryMessenger: controller.binaryMessenger)
+    channel.setMethodCallHandler { [weak self, weak controller] call, result in
+      guard let self = self, let controller = controller else {
+        result(FlutterError(code: "host_unavailable", message: "Host is unavailable.", details: nil))
+        return
+      }
+      self.handle(call, result: result, presenter: controller)
+    }
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult, presenter: FlutterViewController) {
     let arguments = call.arguments as? [String: Any] ?? [:]
     switch call.method {
     case "openWebView":
@@ -40,7 +41,7 @@ import FacebookCore
         result(FlutterError(code: "invalid_settings", message: "Invalid WebView settings.", details: nil))
         return
       }
-      guard let presenter = window?.rootViewController, presenter.viewIfLoaded?.window != nil else {
+      guard presenter.viewIfLoaded?.window != nil else {
         result(FlutterError(code: "host_unavailable", message: "No active window.", details: nil))
         return
       }
@@ -88,5 +89,17 @@ import FacebookCore
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+}
+
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+  var window: UIWindow?
+
+  func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+             options connectionOptions: UIScene.ConnectionOptions) {
+    // UIKit has already installed the Main storyboard in this scene's window.
+    guard let controller = window?.rootViewController as? FlutterViewController,
+          let appDelegate = UIApplication.shared.delegate as? AppDelegate else { return }
+    appDelegate.registerHost(with: controller)
   }
 }
