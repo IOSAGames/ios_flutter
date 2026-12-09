@@ -1,0 +1,81 @@
+import UIKit
+import WebKit
+import XCTest
+@testable import Runner
+
+class RunnerTests: XCTestCase {
+
+  private let settings: [String: Any] = [
+    "fullScreen": true, "useSafeArea": true, "lightStatusBar": true,
+    "backgroundRGB": 0, "controlsRGB": 0xFFFFFF,
+    "javaScriptEnabled": true, "backForwardGestures": false,
+    "closeButtonTitle": "", "retryButtonTitle": "重试",
+  ]
+
+  @MainActor
+  func testWebContentFitsTheSafeAreaAndCanRetryAFailedLoad() throws {
+    let controller = WebViewController(url: try XCTUnwrap(URL(string: "about:blank")),
+                                       settings: try XCTUnwrap(WebViewSettings(settings)))
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    window.rootViewController = controller
+    window.isHidden = false
+    defer { window.isHidden = true }
+    controller.additionalSafeAreaInsets = UIEdgeInsets(top: 22, left: 0, bottom: 15, right: 0)
+    controller.view.layoutIfNeeded()
+    let webView = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? WKWebView }.first)
+    let retry = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UIButton }.first)
+
+    XCTAssertEqual(controller.modalPresentationStyle, .fullScreen)
+    if #available(iOS 13, *) { XCTAssertTrue(controller.isModalInPresentation) }
+    XCTAssertEqual(controller.view.backgroundColor, UIColor(red: 0, green: 0, blue: 0, alpha: 1))
+    XCTAssertEqual(retry.currentTitle, "重试")
+    XCTAssertEqual(controller.view.subviews.compactMap { $0 as? UIButton }.count, 1)
+    XCTAssertEqual(webView.frame, controller.view.safeAreaLayoutGuide.layoutFrame)
+    XCTAssertFalse(webView.isOpaque)
+    XCTAssertTrue(retry.isHidden)
+    controller.webView(webView, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet))
+    XCTAssertTrue(webView.isHidden)
+    XCTAssertFalse(retry.isHidden)
+    retry.sendActions(for: .touchUpInside)
+    XCTAssertTrue(retry.isHidden)
+    XCTAssertFalse(webView.isHidden)
+  }
+
+  @MainActor
+  func testControllerAppliesDifferentPlatformSettings() throws {
+    let alternate: [String: Any] = [
+      "fullScreen": false, "useSafeArea": false, "lightStatusBar": false,
+      "backgroundRGB": 0xFF0000, "controlsRGB": 0x00FF00,
+      "backForwardGestures": true, "javaScriptEnabled": false,
+      "closeButtonTitle": "返回", "retryButtonTitle": "重新载入",
+    ]
+    let controller = WebViewController(url: try XCTUnwrap(URL(string: "about:blank")),
+                                       settings: try XCTUnwrap(WebViewSettings(alternate)))
+    controller.loadViewIfNeeded()
+    controller.additionalSafeAreaInsets.top = 30
+    controller.view.layoutIfNeeded()
+    let webView = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? WKWebView }.first)
+    XCTAssertEqual(controller.modalPresentationStyle, .pageSheet)
+    XCTAssertEqual(webView.frame, controller.view.bounds)
+    XCTAssertTrue(webView.allowsBackForwardNavigationGestures)
+    if #available(iOS 14, *) {
+      XCTAssertFalse(webView.configuration.defaultWebpagePreferences.allowsContentJavaScript)
+    }
+    if #available(iOS 13, *) {
+      XCTAssertFalse(controller.isModalInPresentation)
+      XCTAssertEqual(controller.preferredStatusBarStyle, .darkContent)
+    }
+    XCTAssertEqual(webView.backgroundColor, UIColor(red: 1, green: 0, blue: 0, alpha: 1))
+    let buttons = controller.view.subviews.compactMap { $0 as? UIButton }
+    XCTAssertEqual(Set(buttons.compactMap { $0.currentTitle }), Set(["返回", "重新载入"]))
+  }
+
+  func testMalformedSettingsAreRejected() {
+    var invalid = settings
+    invalid.removeValue(forKey: "useSafeArea")
+    XCTAssertNil(WebViewSettings(invalid))
+    invalid = settings
+    invalid["backgroundRGB"] = -1
+    XCTAssertNil(WebViewSettings(invalid))
+  }
+}
