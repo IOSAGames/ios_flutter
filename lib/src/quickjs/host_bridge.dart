@@ -32,10 +32,13 @@ final class RunnerHost {
   }
 
   Map<String, Function> get capabilities => {
+    if (_runner['EnableDebugLog'] == 'true')
+      'log': (String message) => debugPrint('[platform] $message'),
     'randomBytes16': () => List.generate(16, (_) => _random.nextInt(256)),
     'readDeviceInfo': () => _track(_readDeviceInfo),
+    // Published patches call this bridge name for both HTTP and HTTPS URLs.
     'sendHttpsPost': (String url, String type, String body) =>
-        _track(() => sendHttpsPost(url, type, body)),
+        _track(() => sendHttpPost(url, type, body)),
     'startupValues': _startupValues,
     'saveWebAddress': (String url) => _track(() => _saveWebAddress(url)),
     'prepareFacebook': (String id, String token) =>
@@ -63,7 +66,7 @@ final class RunnerHost {
   }
 
   void _logFailure(String operation, Object error) {
-    if (_runner['EnableUnityLog'] == 'true') {
+    if (_runner['EnableDebugLog'] == 'true') {
       debugPrint('$operation：${error.runtimeType}');
     }
   }

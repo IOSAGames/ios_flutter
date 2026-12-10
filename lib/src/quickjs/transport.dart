@@ -3,8 +3,8 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
-// One bounded HTTPS exchange. The module owns the API and response protocol.
-Future<Map<String, Object>> sendHttpsPost(
+// One bounded HTTP(S) exchange. The module owns the API and response protocol.
+Future<Map<String, Object>> sendHttpPost(
   String address,
   String contentType,
   String body,
@@ -17,8 +17,14 @@ Future<Map<String, Object>> sendHttpsPost(
       contentType,
       body,
     ).timeout(const Duration(seconds: 10));
-  } on Exception {
-    return {'status': 0, 'body': ''};
+  } on Exception catch (error) {
+    return {
+      'status': 0,
+      'body': '',
+      'error': error is FormatException
+          ? error.message
+          : error.runtimeType.toString(),
+    };
   } finally {
     client.close();
   }
@@ -31,11 +37,11 @@ Future<Map<String, Object>> _exchange(
   String body,
 ) async {
   final uri = Uri.parse(address);
-  if (uri.scheme != 'https' ||
+  if ((uri.scheme != 'http' && uri.scheme != 'https') ||
       uri.host.isEmpty ||
       uri.userInfo.isNotEmpty ||
       uri.hasFragment) {
-    throw const FormatException('Expected an HTTPS URL');
+    throw const FormatException('Expected an HTTP or HTTPS URL');
   }
   final request = http.Request('POST', uri)
     ..followRedirects = false

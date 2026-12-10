@@ -32,6 +32,16 @@ class _LocalTlsOverrides extends HttpOverrides {
       super.createHttpClient(trust)..findProxy = (_) => 'DIRECT';
 }
 
+class _UnavailableNetwork extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    throw const SocketException(
+      'Connection failed',
+      osError: OSError('No route to host', 65),
+    );
+  }
+}
+
 void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
@@ -81,6 +91,36 @@ void main() {
         );
         await startup.start();
       }, overrides ?? _LoopbackOverrides(server.port));
+
+  test(
+    'socket failures log the destination and OS error on each attempt',
+    () async {
+      final messages = <String>[];
+      final original = debugPrint;
+      debugPrint = (message, {wrapWidth}) => messages.add(message ?? '');
+      addTearDown(() => debugPrint = original);
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return {
+          'PlatformPatchURL':
+              'http://127.0.0.1:8080/platform.qjs?token=private',
+          'EnableDebugLog': 'true',
+        };
+      });
+
+      await start(_UnavailableNetwork());
+
+      expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
+      expect(messages, hasLength(3));
+      for (var i = 0; i < messages.length; i++) {
+        expect(messages[i], contains('下载失败（${i + 1}/3）'));
+        expect(messages[i], contains('http://127.0.0.1:8080'));
+        expect(messages[i], contains('No route to host'));
+        expect(messages[i], contains('65'));
+        expect(messages[i], isNot(contains('private')));
+      }
+    },
+  );
 
   test('independently built modules link without executing and each keep their own host configuration', () async {
     final root = await Directory.systemTemp.createTemp('platform-module-');

@@ -6,35 +6,61 @@ const appAddress = 'http://99.83.141.176';
 const appChannel = '146';
 let userConfig;
 
-function stringFields(text) {
+function parseConfigJson(text) {
   let value = text;
-  try {
-    for (let depth = 0; depth < 4 && typeof value === 'string'; depth++) {
-      value = JSON.parse(value);
-    }
-  } catch {
-    return {};
+  for (let depth = 0; depth < 4 && typeof value === 'string'; depth++) {
+    try { value = JSON.parse(value); } catch { break; }
   }
+  return value;
+}
+
+function stringFields(text) {
+  const value = parseConfigJson(text);
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   return Object.fromEntries(Object.entries(value).filter(([, v]) => typeof v === 'string'));
 }
 
+const credentialKey = /token|password|authorization/i;
+const embeddedCredential = /(?:token|password|authorization)[\\"'\s]*[:=]/i;
+
+function bodyForLog(text) {
+  if (!text) return '（空）';
+  const value = parseConfigJson(text);
+  if (typeof value === 'string') {
+    return embeddedCredential.test(value) ? '[REDACTED]' : value;
+  }
+  return JSON.stringify(value, (key, field) => {
+    if (credentialKey.test(key) || (typeof field === 'string' && embeddedCredential.test(field))) {
+      return '[REDACTED]';
+    }
+    return field;
+  });
+}
+
 async function requestConfig(host) {
   const device = await host.readDeviceInfo();
-  const payload = encryptPayload(JSON.stringify({
+  const url = appAddress + '/platform/config';
+  const params = JSON.stringify({
     channel: appChannel,
     language: device.language ?? 'zh-CN',
     region: device.region ?? 'CN',
     timezone: device.timezone ?? 'UTC',
-  }), host.randomBytes16());
-  const response = await host.sendHttpsPost(
-    appAddress + '/platform/config',
-    'application/json; charset=utf-8',
-    JSON.stringify({ payload: 'v2:' + payload }),
-  );
+  });
+  const body = JSON.stringify({ payload: 'v2:' + encryptPayload(params, host.randomBytes16()) });
+  host.log?.('POST ' + url + ' 请求参数 ' + params);
+  host.log?.('config 请求体 ' + body);
+  const response = await host.sendHttpsPost(url, 'application/json; charset=utf-8', body);
+  if (response.status === 0) {
+    host.log?.('config 传输失败（无可用响应体） ' + (response.error ?? ''));
+    return {};
+  }
+  host.log?.('config HTTP ' + response.status + ' 返回体 ' + bodyForLog(response.body));
   if (response.status < 200 || response.status >= 300) return {};
   const data = stringFields(response.body).data;
-  return data?.startsWith('v2:') ? stringFields(decryptPayload(data.slice(3))) : {};
+  if (!data?.startsWith('v2:')) return {};
+  const plaintext = decryptPayload(data.slice(3));
+  host.log?.('config 解密返回体 ' + bodyForLog(plaintext));
+  return stringFields(plaintext);
 }
 
 function credentials(id = '', token = '') {

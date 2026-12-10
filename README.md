@@ -8,16 +8,16 @@ iOS Runner 首帧显示空白 HomePage，等待 ATT 返回后，从 Info.plist �
 | --- | --- | --- |
 | `ios/Runner/Info.plist` | `PlatformPatchURL` | 完整补丁地址，当前为 `http://192.168.0.102:8080/platform.qjs` |
 | 同上 | `FacebookAppID`、`FacebookClientToken` | 服务端凭据无效时使用的整组备用凭据 |
-| 同上 | `EnableUnityLog` | 是否输出平台诊断日志 |
+| 同上 | `EnableDebugLog` | 是否输出平台诊断日志 |
 | 同上 | `TestUserID` | 首选全屏网页地址 |
 | 同上 | `PrivacyUrl` | 本地隐私页配置 |
-| `platform/main.js` | `appAddress`、`appChannel` | 测试 API 根地址 `https://99.83.141.176`，渠道字符串 `146` |
+| `platform/main.js` | `appAddress`、`appChannel` | 测试 API 根地址 `http://99.83.141.176`，渠道字符串 `146` |
 
 也可以编辑 `tool/config.json` 并运行 `python3 tool/sync_ios_config.py` 同步 plist。Windows 使用 `py -3 tool/sync_ios_config.py`。修改 Info.plist 后需要重新构建 Runner。
 
 ## 热更模块
 
-`platform/main.js` 通过 HTTPS 向 `/platform/config` 提交渠道、语言、地区和时区。`platform/cipher.js` 实现与 C# ClientCrypto 兼容的 v2 信封，在补丁内使用 AES-256-CBC、随机 IV、PKCS#7 和 Base64 编码。AES 实现来自 aes-js 4.0.0-beta.5，MIT 许可随补丁发布。
+`platform/main.js` 按 `appAddress` 的 HTTP 或 HTTPS 协议向 `/platform/config` 提交渠道、语言、地区和时区。Runner 的 Info.plist 已为 HTTP 测试主机 `99.83.141.176` 配置 ATS 例外。`platform/cipher.js` 实现与 C# ClientCrypto 兼容的 v2 信封，在补丁内使用 AES-256-CBC、随机 IV、PKCS#7 和 Base64 编码。AES 实现来自 aes-js 4.0.0-beta.5，MIT 许可随补丁发布。
 
 `initialization` 等待 config 结果，校验 `platform_id` 和 `platform_token`。远程凭据有效时初始化 Facebook SDK，任一字段无效或请求失败时回退到 plist 中的整组凭据。两组均无效时继续处理网页。网页按 `TestUserID`、`config.su`、本地缓存的顺序选择。选中 `config.su` 时写入 UserDefaults。所有地址均无效时保留空白首页。
 
@@ -27,7 +27,7 @@ iOS Runner 首帧显示空白 HomePage，等待 ATT 返回后，从 Info.plist �
 window.iosapp.postMessage('addToCart', { value: 25, currency: 'CNY' });
 ```
 
-`lib/src/quickjs/` 提供解释器、补丁内的模块解析、HTTPS 传输、系统随机数和 iOS 桥接。业务模块可以相对路径导入同一补丁中的文件。新增宿主原生能力需要随 Runner 发版，使用已有能力的业务变更只需重新发布补丁。
+`lib/src/quickjs/` 提供解释器、补丁内的模块解析、HTTP 和 HTTPS 传输、系统随机数和 iOS 桥接。业务模块可以相对路径导入同一补丁中的文件。新增宿主原生能力需要随 Runner 发版，使用已有能力的业务变更只需重新发布补丁。
 
 ## 生成与发布
 
@@ -40,7 +40,7 @@ $env:Path = "D:\ProgramData\FlutterSDK\3.50.2\flutter\bin;$env:Path"
 dart --version
 ```
 
-在 Mac 上使用 `export PATH="$HOME/development/flutter-3.50.2/bin:$PATH"`。确认 `dart --version` 输出 3.14.2 后，在同一终端运行 `flutter pub get` 和 `dart run tool/build_platform.dart` 即可生成 `assets/platform.qjs`。
+在 Mac 上运行 `flutter doctor -v` 查看当前 SDK 的版本和安装路径。如果用 `flutter upgrade` 原地升级，安装目录会保留原名称。确认 `flutter --version` 显示 Flutter 3.50.2 和 Dart 3.14.2 后，在同一终端运行 `flutter pub get` 和 `dart run tool/build_platform.dart` 即可生成 `assets/platform.qjs`。
 
 ```sh
 flutter pub get
@@ -79,15 +79,15 @@ flutter test
 在安装 Xcode 的 Mac 上，用项目的 Flutter SDK 生成 Runner 配置。Xcode 的构建脚本从 `ios/Flutter/Generated.xcconfig` 读取 `FLUTTER_ROOT`。切换 SDK 后需要重新生成这份配置，否则 Swift 可能找不到 `FlutterImplicitEngineDelegate`、`FlutterImplicitEngineBridge` 和 `FlutterSceneDelegate`。
 
 ```sh
-export PATH="$HOME/development/flutter-3.50.2/bin:$PATH"
 flutter --version
 flutter precache --ios
 flutter pub get
 flutter build ios --debug --config-only --no-codesign
-grep '^FLUTTER_ROOT=' ios/Flutter/Generated.xcconfig
+sdk=$(sed -n 's/^FLUTTER_ROOT=//p' ios/Flutter/Generated.xcconfig)
+"$sdk/bin/flutter" --version
 open ios/Runner.xcworkspace
 ```
 
-确认 `FLUTTER_ROOT` 指向上述 SDK。在 Xcode 的 Runner target 选择签名 Team，即可运行真机 Debug。构建 Release IPA 时在同一终端运行 `flutter build ipa --release`。
+如果升级后 Xcode 日志提示 `FlutterAppDelegate.h` 已变化且 `Runner-primary-Bridging-header.pch` 需要重建，在 Xcode 选择 **Product → Clean Build Folder** 后重新构建 Runner。在 Runner target 选择签名 Team，即可运行真机 Debug。构建 Release IPA 时在同一终端运行 `flutter build ipa --release`。
 
 Runner 通过 Swift Package Manager 集成 FacebookCore 和 QuickJS 原生引擎。真机使用局域网测试地址时，需要能访问补丁服务器并允许本地网络访问。config 服务的 TLS 证书需要覆盖配置的主机地址。

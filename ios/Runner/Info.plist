@@ -71,6 +71,11 @@
 	<dict>
 		<key>NSExceptionDomains</key>
 		<dict>
+			<key>99.83.141.176</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
 			<key>192.168.0.102</key>
 			<dict>
 				<key>NSExceptionAllowsInsecureHTTPLoads</key>
@@ -78,7 +83,7 @@
 			</dict>
 		</dict>
 	</dict>
-	<key>EnableUnityLog</key>
+	<key>EnableDebugLog</key>
 	<false/>
 	<key>PrivacyUrl</key>
 	<string></string>

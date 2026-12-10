@@ -37,7 +37,7 @@ class PlatformStartup {
     );
     final patchUrl = runner?['PlatformPatchURL']?.trim() ?? '';
     if (runner == null || patchUrl.isEmpty) return;
-    final enableLog = runner['EnableUnityLog'] == 'true';
+    final enableLog = runner['EnableDebugLog'] == 'true';
     final module = await _loadModule(patchUrl, runner, enableLog);
     if (module == null) return;
     try {
@@ -62,12 +62,26 @@ class PlatformStartup {
     bool enableLog,
   ) async {
     for (var attempt = 1; attempt <= 3; attempt++) {
+      Uri? uri;
+      var stage = '下载';
       try {
-        final uri = Uri.parse(patchUrl);
+        uri = Uri.parse(patchUrl);
         final file = await _downloadPatch(uri);
+        stage = '加载';
         return await PlatformModule.load(file, runner);
+      } on SocketException catch (error) {
+        if (enableLog) {
+          debugPrint(
+            '补丁$stage失败（$attempt/3） ${uri?.origin}：'
+            'SocketException: ${error.osError ?? error.message}',
+          );
+        }
+        // iOS can reject the first connection while the local network alert is open.
+        if (attempt < 3) await Future<void>.delayed(Duration(seconds: attempt));
       } catch (error) {
-        if (enableLog) debugPrint('补丁下载或加载失败（$attempt/3）：${error.runtimeType}');
+        if (enableLog) {
+          debugPrint('补丁$stage失败（$attempt/3）：${error.runtimeType}');
+        }
       }
     }
     return null;

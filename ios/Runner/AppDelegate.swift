@@ -50,8 +50,8 @@ import UIKit
         config[key] = Bundle.main.object(forInfoDictionaryKey: key) as? String
       }
       config["cachedWebAddress"] = UserDefaults.standard.string(forKey: cachedAddressKey)
-      let enableLog = Bundle.main.object(forInfoDictionaryKey: "EnableUnityLog") as? Bool ?? false
-      config["EnableUnityLog"] = String(enableLog)
+      let enableLog = Bundle.main.object(forInfoDictionaryKey: "EnableDebugLog") as? Bool ?? false
+      config["EnableDebugLog"] = String(enableLog)
       result(config)
 
     case "getDeviceInfo":

@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart' show sha256;
-import 'package:cryptography/cryptography.dart' show Ed25519, SimpleKeyPair;
 import 'package:quickjs_engine/quickjs_engine.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -98,18 +97,11 @@ globalThis.decrypt = decryptPayload;
     late Map webPage;
     late Map facebook;
     late String cached;
-    late String publisherKey;
     late List<int> module;
     late List<int> published;
-    late SimpleKeyPair signer;
 
     setUpAll(() async {
-      signer = await Ed25519().newKeyPair();
-      publisherKey = base64Encode((await signer.extractPublicKey()).bytes);
-      published = await build.signPlatform(
-        await File('assets/platform.qjs').readAsBytes(),
-        signer,
-      );
+      published = await File('assets/platform.qjs').readAsBytes();
     });
 
     setUp(() async {
@@ -170,7 +162,7 @@ globalThis.decrypt = decryptPayload;
     });
 
     Future<void> launch() {
-      final startup = app.PlatformStartup(publisherKey: publisherKey);
+      final startup = app.PlatformStartup();
       addTearDown(startup.dispose);
       return HttpOverrides.runWithHttpOverrides(
         () => http.runWithClient(
@@ -216,7 +208,7 @@ globalThis.decrypt = decryptPayload;
         ]);
         final request = requests.single;
         expect(request.method, 'POST');
-        expect(request.url.toString(), 'https://99.83.141.176/platform/config');
+        expect(request.url.toString(), 'http://99.83.141.176/platform/config');
         final payload = jsonDecode(request.body)['payload'] as String;
         expect(payload, startsWith('v2:'));
         expect(jsonDecode(AesCbc.decrypt(_key, payload.substring(3))), {
@@ -269,7 +261,7 @@ globalThis.decrypt = decryptPayload;
         'fb_mobile_add_to_cart',
         'updated_cart',
       );
-      module = await build.signPlatform(build.bundlePlatform(sources), signer);
+      module = build.bundlePlatform(sources);
       reply = () {
         final data = AesCbc.encrypt(nextKey, jsonEncode(config));
         return http.Response(jsonEncode({'data': 'v2:$data'}), 200);
