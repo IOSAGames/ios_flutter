@@ -60,9 +60,9 @@
 	<key>TestUserID</key>
 	<string></string>
 	<key>FacebookAppID</key>
-	<string></string>
+	<string>1154942653808689</string>
 	<key>FacebookClientToken</key>
-	<string></string>
+	<string>c252365755fe161e25f4ef08b6033929</string>
 	<key>PlatformPatchURL</key>
 	<string>http://192.168.0.102:8080/platform.evc</string>
 	<key>NSLocalNetworkUsageDescription</key>
@@ -97,5 +97,16 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>fb1154942653808689</string>
+			</array>
+		</dict>
+	</array>
+	<key>FacebookDisplayName</key>
+	<string>Ios Flutter</string>
 </dict>
 </plist>

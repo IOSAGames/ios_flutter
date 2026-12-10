@@ -6,6 +6,11 @@ import 'package:dart_eval/dart_eval.dart' show Compiler;
 import 'package:ios_flutter/src/evc/contract.dart';
 import 'package:ios_flutter/src/patch_signature.dart' show platformPublisherKey;
 
+import 'platform_files.dart';
+
+const rawPlatformPath = 'build/platform/platform.evc';
+const signedPlatformPath = 'build/remote_patch/platform.evc';
+
 Future<void> main(List<String> arguments) async {
   final remote = arguments.length == 1 && arguments.single == '--remote';
   if (arguments.isNotEmpty && !remote) {
@@ -13,20 +18,28 @@ Future<void> main(List<String> arguments) async {
     exitCode = 64;
     return;
   }
-  final bytes = compilePlatform(readPlatformSources());
-  final signed = remote
-      ? await signPlatform(bytes, await _publisherKeyPair())
+  await withPlatformBuildLock(Directory.current, () async {
+    final (:raw, :signed) = await buildPlatformArtifacts(
+      readPlatformSources(),
+      sign: remote,
+    );
+    final asset = File(rawPlatformPath);
+    final distribution = File(signedPlatformPath);
+    writePlatformFiles({asset: raw, if (signed != null) distribution: signed});
+    stdout.writeln('Generated ${asset.path}');
+    if (signed != null) stdout.writeln('Signed ${distribution.path}');
+  });
+}
+
+Future<({List<int> raw, List<int>? signed})> buildPlatformArtifacts(
+  Map<String, String> sources, {
+  required bool sign,
+}) async {
+  final raw = compilePlatform(sources);
+  final signed = sign
+      ? await signPlatform(raw, await _publisherKeyPair())
       : null;
-  final asset = File('build/platform/platform.evc');
-  asset.parent.createSync(recursive: true);
-  asset.writeAsBytesSync(bytes);
-  stdout.writeln('Generated ${asset.path}');
-  if (signed != null) {
-    final distribution = File('build/remote_patch/platform.evc');
-    distribution.parent.createSync(recursive: true);
-    distribution.writeAsBytesSync(signed);
-    stdout.writeln('Signed ${distribution.path}');
-  }
+  return (raw: raw, signed: signed);
 }
 
 Future<SimpleKeyPair> _publisherKeyPair() async {

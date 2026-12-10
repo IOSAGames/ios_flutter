@@ -27,9 +27,16 @@ window.iosapp.postMessage('addToCart', { value: 25, currency: 'CNY' });
 | 同上 | `FacebookAppID`、`FacebookClientToken` | Facebook 备用凭据 |
 | 同上 | `EnableDebugLog` | 控制启动、配置请求和 Facebook 调试日志。在 Xcode 控制台筛选 `[platform]` |
 | 同上 | `TestUserID`、`PrivacyUrl` | 优先网页地址、本地隐私页配置 |
-| `platform/main.dart` | `_appAddress`、`_appChannel` | API 根地址和渠道 |
+| `tool/config.json` | `AppAddress`、`AppChannel` | API 根地址和渠道字符串，同步到 `platform/main.dart` 的 `_appAddress`、`_appChannel` |
 
-也可编辑 `tool/config.json` 并运行 `python3 tool/sync_ios_config.py` 同步 plist。Windows 使用 `py -3 tool/sync_ios_config.py`。修改 plist 后需要重新构建 Runner。局域网真机测试需要本地网络权限和可达的服务器。Info.plist 保留了现有 HTTP 测试主机的 ATS 例外。
+编辑 `tool/config.json` 后，在 Windows 或 Mac 的项目根目录运行以下命令。工具会同步 Info.plist 中的 FB 配置和补丁地址，把 API 根地址和渠道写入平台源码，并重新编译 EVC。
+
+```sh
+flutter pub get
+dart run tool/sync_ios_config.dart
+```
+
+`AppAddress` 填写 HTTP(S) API 根地址，例如 `http://99.83.141.176/api`。模块会追加 `/platform/config`。`AppChannel` 填字符串，例如 `"146"`。使用 HTTPS 或已有 ATS 例外的主机时，只改这两项即可通过新 EVC 生效。切换到需要新增 ATS 例外的 HTTP 主机时，还需更新 Info.plist 并重新构建 Runner。局域网真机测试需要本地网络权限和可达的服务器。
 
 ## 构建与分发平台模块
 
@@ -42,10 +49,7 @@ $env:Path = "D:\ProgramData\FlutterSDK\3.50.2\flutter\bin;$env:Path"
 flutter --version
 ```
 
-```sh
-flutter pub get
-dart run tool/build_platform.dart --remote
-```
+同步工具根据 `PLATFORM_PATCH_URL` 的协议生成发布文件。HTTP 自动生成原始和签名 EVC。HTTPS 或留空时默认生成原始 EVC，如需同时生成签名文件，运行 `dart run tool/sync_ios_config.dart --remote`。命令完成后，将对应的文件上传到补丁地址。
 
 | 分发方式 | 应发布的文件 |
 | --- | --- |

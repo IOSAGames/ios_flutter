@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ios_flutter/src/evc/runtime.dart';
 
 import '../tool/build_platform.dart' as build;
+import '../tool/sync_ios_config.dart' show updatePlatformSource;
 import 'fixtures/reference_cipher.dart';
 
 class _LoopbackNetwork extends HttpOverrides {
@@ -30,9 +31,10 @@ void main() {
 
   List<int> compile(String address) {
     final sources = build.readPlatformSources();
-    sources['main.dart'] = sources['main.dart']!.replaceFirst(
-      RegExp("const _appAddress = '[^']+';"),
-      "const _appAddress = '$address';",
+    sources['main.dart'] = updatePlatformSource(
+      sources['main.dart']!,
+      appAddress: address,
+      appChannel: 'test',
     );
     return build.compilePlatform(sources);
   }

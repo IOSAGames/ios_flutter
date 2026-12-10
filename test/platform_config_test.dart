@@ -14,6 +14,7 @@ import 'package:ios_flutter/src/evc/host_bridge.dart' as bridge;
 import 'fixtures/reference_cipher.dart';
 
 import '../tool/build_platform.dart' as build;
+import '../tool/sync_ios_config.dart' show updatePlatformSource;
 
 class _LoopbackOverrides extends HttpOverrides {
   _LoopbackOverrides(this.port);
@@ -98,11 +99,21 @@ String decrypt(String text) => _decryptPayload(text);
 
     late SimpleKeyPair signer;
     late String publisherKey;
+    Map<String, String> testSources() {
+      final sources = build.readPlatformSources();
+      sources['main.dart'] = updatePlatformSource(
+        sources['main.dart']!,
+        appAddress: 'http://platform.example.test/api',
+        appChannel: '146',
+      );
+      return sources;
+    }
+
     setUpAll(() async {
       signer = await Ed25519().newKeyPair();
       publisherKey = base64Encode((await signer.extractPublicKey()).bytes);
       published = await build.signPlatform(
-        build.compilePlatform(build.readPlatformSources()),
+        build.compilePlatform(testSources()),
         signer,
       );
     });
@@ -217,7 +228,7 @@ String decrypt(String text) => _decryptPayload(text);
         expect(request.method, 'POST');
         expect(
           request.url.toString(),
-          'http://99.83.141.176/api/platform/config',
+          'http://platform.example.test/api/platform/config',
         );
         final payload = jsonDecode(request.body)['payload'] as String;
         expect(payload, startsWith('v2:'));
@@ -256,7 +267,7 @@ String decrypt(String text) => _decryptPayload(text);
       const nextKey = 'interop-test-api-key';
       String keyBytes(String secret) =>
           base64Encode(sha256.convert(utf8.encode(secret)).bytes);
-      final sources = build.readPlatformSources();
+      final sources = testSources();
       sources['main.dart'] = sources['main.dart']!
           .replaceFirst('/platform/config', '/alternate/config')
           .replaceFirst(
