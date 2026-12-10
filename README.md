@@ -36,7 +36,9 @@ flutter pub get
 dart run tool/sync_ios_config.dart
 ```
 
-`AppAddress` 填写 HTTP(S) API 根地址，例如 `http://99.83.141.176/api`。模块会追加 `/platform/config`。`AppChannel` 填字符串，例如 `"146"`。使用 HTTPS 或已有 ATS 例外的主机时，只改这两项即可通过新 EVC 生效。切换到需要新增 ATS 例外的 HTTP 主机时，还需更新 Info.plist 并重新构建 Runner。局域网真机测试需要本地网络权限和可达的服务器。
+`AppAddress` 填写 HTTP(S) API 根地址，例如 `http://99.83.141.176/api`。模块会追加 `/platform/config`。`AppChannel` 填字符串，例如 `"146"`。本项目的补丁下载和配置请求使用 Dart 的 `HttpClient`，支持直接访问 HTTP IP 地址。更换 API 地址或渠道后，发布新 EVC 即可生效。更换 `PlatformPatchURL` 后需要重新构建 Runner。真机访问局域网 IP 需要本地网络权限和可达的服务器。
+
+WKWebView 加载的网页和子资源遵循 iOS 的 ATS 策略。网页使用 HTTPS 可兼容项目支持的 iOS 版本。[Apple 的 ATS 说明](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapptransportsecurity/nsallowslocalnetworking)
 
 ## 构建与分发平台模块
 

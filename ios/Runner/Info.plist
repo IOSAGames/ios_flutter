@@ -67,22 +67,6 @@
 	<string>http://192.168.0.102:8080/platform.evc</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于连接局域网测试服务器，下载应用启动所需的平台模块。</string>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSExceptionDomains</key>
-		<dict>
-			<key>99.83.141.176</key>
-			<dict>
-				<key>NSExceptionAllowsInsecureHTTPLoads</key>
-				<true/>
-			</dict>
-			<key>192.168.0.102</key>
-			<dict>
-				<key>NSExceptionAllowsInsecureHTTPLoads</key>
-				<true/>
-			</dict>
-		</dict>
-	</dict>
 	<key>EnableDebugLog</key>
 	<true/>
 	<key>PrivacyUrl</key>
