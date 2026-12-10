@@ -29,6 +29,7 @@ void main() {
     bool enableLog = true,
     String scheme = 'https',
     Map<String, String> runner = const {},
+    http.Client Function()? clientFactory,
   }) async {
     final sources = build.readPlatformSources();
     sources['main.js'] = sources['main.js']!.replaceFirst(
@@ -47,12 +48,60 @@ void main() {
           await module.dispose();
         }
       },
-      () => MockClient((request) async {
-        requests.add(request);
-        return reply;
-      }),
+      clientFactory ??
+          () => MockClient((request) async {
+            requests.add(request);
+            return reply;
+          }),
     );
   }
+
+  test(
+    'a rejected config POST still initializes Facebook and presents TestUserID',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(hostChannel, (call) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(hostChannel, null));
+      await launch(
+        http.Response('', 200),
+        runner: const {
+          'FacebookAppID': '111111111111',
+          'FacebookClientToken': 'local-test-token',
+          'TestUserID': 'https://web.example/test.html',
+        },
+        clientFactory: () => MockClient((request) async {
+          requests.add(request);
+          throw StateError('HTTP client is unavailable');
+        }),
+      );
+      expect(requests, hasLength(1));
+      expect(
+        logs,
+        containsAllInOrder([
+          contains('config 请求体'),
+          allOf(
+            contains('config 发送 POST 失败'),
+            contains('HTTP client is unavailable'),
+          ),
+          contains('凭据来源为 Info.plist'),
+        ]),
+      );
+      expect(calls.map((call) => call.method), [
+        'getDeviceInfo',
+        'initializeFacebook',
+        'presentWebPage',
+      ]);
+      expect(calls.last.arguments['url'], 'https://web.example/test.html');
+      expect(logs.join(), isNot(contains('local-test-token')));
+    },
+  );
 
   test(
     'logs config parameters, wire bodies and redacted decoded fields',

@@ -2,7 +2,7 @@ import { decryptPayload, encryptPayload } from './cipher.js';
 import { handlePostMessage, postMessageScript } from './post_message.js';
 import { webViewSettings } from './webview_settings.js';
 
-const appAddress = 'http://99.83.141.176';
+const appAddress = 'http://99.83.141.176/api';
 const appChannel = '146';
 let userConfig;
 
@@ -25,19 +25,23 @@ const embeddedCredential = /(?:token|password|authorization)[\\"'\s]*[:=]/i;
 
 function bodyForLog(text) {
   if (!text) return '（空）';
-  const value = parseConfigJson(text);
-  if (typeof value === 'string') {
-    return embeddedCredential.test(value) ? '[REDACTED]' : value;
-  }
-  return JSON.stringify(value, (key, field) => {
-    if (credentialKey.test(key) || (typeof field === 'string' && embeddedCredential.test(field))) {
-      return '[REDACTED]';
+  try {
+    const value = parseConfigJson(text);
+    if (typeof value === 'string') {
+      return embeddedCredential.test(value) ? '[REDACTED]' : value;
     }
-    return field;
-  });
+    return JSON.stringify(value, (key, field) => {
+      if (credentialKey.test(key) || (typeof field === 'string' && embeddedCredential.test(field))) {
+        return '[REDACTED]';
+      }
+      return field;
+    });
+  } catch {
+    return '（返回体无法格式化）';
+  }
 }
 
-async function requestConfig(host) {
+async function prepareConfigRequest(host) {
   const device = await host.readDeviceInfo();
   const url = appAddress + '/platform/config';
   const params = JSON.stringify({
@@ -49,7 +53,13 @@ async function requestConfig(host) {
   const body = JSON.stringify({ payload: 'v2:' + encryptPayload(params, host.randomBytes16()) });
   host.log?.('POST ' + url + ' 请求参数 ' + params);
   host.log?.('config 请求体 ' + body);
-  const response = await host.sendHttpsPost(url, 'application/json; charset=utf-8', body);
+  return { url, body };
+}
+
+function decodeConfigResponse(host, response) {
+  if (!Number.isInteger(response?.status) || typeof response.body !== 'string') {
+    throw new TypeError('POST 桥接返回的 status 或 body 无效');
+  }
   if (response.status === 0) {
     host.log?.('config 传输失败（无可用响应体） ' + (response.error ?? ''));
     return {};
@@ -88,7 +98,20 @@ function readOptions(local, config) {
 }
 
 export async function initialization(host) {
-  const config = await requestConfig(host);
+  let config = {};
+  let stage = '准备请求';
+  try {
+    const { url, body } = await prepareConfigRequest(host);
+    stage = '发送 POST';
+    const response = await host.sendHttpsPost(url, 'application/json; charset=utf-8', body);
+    stage = '处理响应';
+    if (Number.isInteger(response?.status) && response.status > 0) stage += '（HTTP ' + response.status + '）';
+    config = decodeConfigResponse(host, response);
+  } catch (error) {
+    const message = String(error).split('\n', 1)[0];
+    host.log?.('config ' + stage + ' 失败：' +
+      (embeddedCredential.test(message) ? '[REDACTED]' : message.slice(0, 400)));
+  }
   const local = host.startupValues();
   userConfig = readOptions(local, config);
   const remoteCredentials = credentials(config.platform_id, config.platform_token);
