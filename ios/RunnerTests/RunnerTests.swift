@@ -87,4 +87,28 @@ class RunnerTests: XCTestCase {
     invalid["backgroundRGB"] = -1
     XCTAssertNil(WebViewSettings(invalid))
   }
+
+  @MainActor
+  func testTestUserIDAcceptsOnlyAbsoluteWebAddresses() {
+    for address in ["https://example.com/test?q=1#section", "http://localhost:8080/test"] {
+      XCTAssertEqual(WebViewController.webURL(from: "  \(address)\n")?.absoluteString, address)
+    }
+    let invalid: [Any?] = [nil, 123, "", "test-user-42", "//example.com", "https://",
+                           "https://bad host", "https://example.com:99999",
+                           "file:///tmp/test", "javascript:alert(1)"]
+    for value in invalid {
+      XCTAssertNil(WebViewController.webURL(from: value))
+    }
+  }
+
+  @MainActor
+  func testWebEventsRequireTheOriginalMainFrameOrigin() throws {
+    let bridge = WebEventBridge(origin: try XCTUnwrap(URL(string: "https://example.test/app"))) { _, _ in }
+    XCTAssertTrue(bridge.accepts(mainFrame: true, scheme: "https", host: "example.test", port: 0))
+    XCTAssertTrue(bridge.accepts(mainFrame: true, scheme: "https", host: "example.test", port: 443))
+    XCTAssertFalse(bridge.accepts(mainFrame: false, scheme: "https", host: "example.test", port: 443))
+    XCTAssertFalse(bridge.accepts(mainFrame: true, scheme: "http", host: "example.test", port: 80))
+    XCTAssertFalse(bridge.accepts(mainFrame: true, scheme: "https", host: "sub.example.test", port: 443))
+    XCTAssertFalse(bridge.accepts(mainFrame: true, scheme: "https", host: "example.test", port: 8443))
+  }
 }

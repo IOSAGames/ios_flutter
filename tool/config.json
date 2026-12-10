@@ -1,0 +1,5 @@
+{
+  "FACEBOOK_APP_ID": "",
+  "FACEBOOK_CLIENT_TOKEN": "",
+  "PLATFORM_PATCH_URL": "http://192.168.0.102:8080/platform.evc"
+}

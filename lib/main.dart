@@ -1,87 +1,118 @@
-import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
-import 'platform_runtime.dart';
+import 'src/evc/runtime.dart';
+import 'src/patch_signature.dart';
 
-void main() {
+const _hostChannel = MethodChannel('ios_flutter/host');
+final _platformStartup = PlatformStartup();
+
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(MainApp(platform: PlatformRuntime()));
+  runApp(const MainApp());
+  await WidgetsBinding.instance.endOfFrame;
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+    await _hostChannel.invokeMethod<int>('requestTrackingAuthorization');
+    await _platformStartup.start();
+  }
+}
+
+class PlatformStartup {
+  PlatformStartup({this.publisherKey = platformPublisherKey});
+
+  final String publisherKey;
+  Future<void>? _started;
+
+  Future<void> start() => _started ??= _downloadAndInitialize();
+
+  Future<void> _downloadAndInitialize() async {
+    final runner = await _hostChannel.invokeMapMethod<String, String>(
+      'getRunnerConfiguration',
+    );
+    final patchUrl = runner?['PlatformPatchURL']?.trim() ?? '';
+    if (runner == null || patchUrl.isEmpty) return;
+    final enableLog = runner['EnableUnityLog'] == 'true';
+    final module = await _loadModule(patchUrl, runner, enableLog);
+    if (module == null) return;
+    try {
+      await module.initialization();
+    } catch (error) {
+      if (enableLog) debugPrint('平台初始化失败：${error.runtimeType}');
+    }
+  }
+
+  Future<PlatformModule?> _loadModule(
+    String patchUrl,
+    Map<String, String> runner,
+    bool enableLog,
+  ) async {
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      try {
+        final uri = Uri.parse(patchUrl);
+        final file = await _downloadPatch(uri);
+        if (uri.scheme == 'https') {
+          try {
+            return PlatformModule.load(ByteData.sublistView(file), runner);
+          } catch (_) {
+            // Older HTTPS distributions append a signature to the bytecode.
+          }
+        }
+        final bytes = await verifySignedEvc(file, publisherKey);
+        return PlatformModule.load(bytes, runner);
+      } catch (error) {
+        if (enableLog) debugPrint('补丁下载或加载失败（$attempt/3）：${error.runtimeType}');
+      }
+    }
+    return null;
+  }
+}
+
+Future<Uint8List> _downloadPatch(Uri uri) async {
+  if (uri.host.isEmpty || !{'https', 'http'}.contains(uri.scheme)) {
+    throw const FormatException('补丁需要完整的 HTTP 或 HTTPS 地址');
+  }
+  final client = HttpClient();
+  try {
+    return await _readPatch(client, uri).timeout(const Duration(seconds: 10));
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Future<Uint8List> _readPatch(HttpClient client, Uri uri) async {
+  final request = await client.getUrl(uri);
+  request.followRedirects = false;
+  request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+  final response = await request.close();
+  if (response.statusCode != HttpStatus.ok) {
+    throw HttpException('补丁服务器返回 HTTP ${response.statusCode}');
+  }
+  final bytes = BytesBuilder(copy: false);
+  await for (final chunk in response) {
+    if (bytes.length + chunk.length > 4 * 1024 * 1024) {
+      throw const FormatException('补丁超过 4 MiB');
+    }
+    bytes.add(chunk);
+  }
+  return bytes.takeBytes();
 }
 
 class MainApp extends StatelessWidget {
-  const MainApp({super.key, required this.platform});
-
-  final PlatformRuntime platform;
+  const MainApp({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(scaffoldBackgroundColor: Colors.black),
-      home: _HomePage(platform: platform),
-    );
-  }
+  Widget build(BuildContext context) =>
+      const MaterialApp(debugShowCheckedModeBanner: false, home: HomePage());
 }
 
-class _HomePage extends StatefulWidget {
-  const _HomePage({required this.platform});
-  final PlatformRuntime platform;
+class HomePage extends StatelessWidget {
+  const HomePage({super.key});
 
   @override
-  State<_HomePage> createState() => _HomePageState();
-}
-
-class _HomePageState extends State<_HomePage> {
-  bool _opening = false;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_initializeFacebook());
-  }
-
-  Future<void> _initializeFacebook() async {
-    try {
-      await widget.platform.initializeFacebook();
-    } on PlatformException catch (error) {
-      if (error.code != 'facebook_not_configured') {
-        debugPrint('Facebook 初始化失败：${error.code}');
-      }
-    } catch (error) {
-      debugPrint('Facebook 初始化失败：${error.runtimeType}');
-    }
-  }
-
-  Future<void> _open() async {
-    if (_opening) return;
-    setState(() => _opening = true);
-    try {
-      await widget.platform.openFullScreenWebView();
-    } catch (error) {
-      if (!mounted) return;
-      final message =
-          error is MissingPluginException ? '请在 iOS 设备上打开网页。' : '无法打开网页，请重试。';
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
-    } finally {
-      if (mounted) setState(() => _opening = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: FilledButton(
-            onPressed: _opening ? null : _open,
-            child: const Text('打开全屏网页'),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) =>
+      const Scaffold(backgroundColor: Colors.black);
 }

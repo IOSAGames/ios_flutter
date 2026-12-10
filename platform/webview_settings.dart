@@ -1,6 +1,6 @@
-const webViewUrl = 'https://www.baidu.com';
+part of 'main.dart';
 
-const webViewSettings = <String, Object>{
+const _webViewSettings = <String, Object>{
   'fullScreen': true,
   'useSafeArea': true,
   'backgroundRGB': 0x000000,

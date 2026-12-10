@@ -57,6 +57,33 @@
 	</array>
 	<key>UIRequiresFullScreen</key>
 	<true/>
+	<key>TestUserID</key>
+	<string></string>
+	<key>FacebookAppID</key>
+	<string></string>
+	<key>FacebookClientToken</key>
+	<string></string>
+	<key>PlatformPatchURL</key>
+	<string>http://192.168.0.102:8080/platform.evc</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于连接局域网测试服务器，下载应用启动所需的平台模块。</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>192.168.0.102</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
+	<key>EnableUnityLog</key>
+	<false/>
+	<key>PrivacyUrl</key>
+	<string></string>
+	<key>NSUserTrackingUsageDescription</key>
+	<string>允许使用广告标识符来衡量 Facebook 广告带来的应用安装和应用内事件。</string>
 	<key>FacebookAutoLogAppEventsEnabled</key>
 	<false/>
 	<key>FacebookAdvertiserIDCollectionEnabled</key>

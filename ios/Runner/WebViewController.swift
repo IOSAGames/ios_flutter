@@ -31,16 +31,62 @@ private extension UIColor {
   }
 }
 
+@MainActor
+final class WebEventBridge: NSObject, WKScriptMessageHandler {
+  private let origin: URL
+  private let send: ([String: Any], URL?) -> Void
+
+  init(origin: URL, send: @escaping ([String: Any], URL?) -> Void) {
+    self.origin = origin
+    self.send = send
+  }
+
+  func accepts(mainFrame: Bool, scheme: String, host: String, port: Int) -> Bool {
+    let defaultPort = origin.scheme?.lowercased() == "https" ? 443 : 80
+    return mainFrame && scheme.lowercased() == origin.scheme?.lowercased()
+      && host.lowercased() == origin.host?.lowercased()
+      && (port == 0 ? defaultPort : port) == (origin.port ?? defaultPort)
+  }
+
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    let source = message.frameInfo.securityOrigin
+    guard accepts(mainFrame: message.frameInfo.isMainFrame, scheme: source.protocol, host: source.host, port: source.port),
+          let envelope = message.body as? [String: Any], let body = envelope["body"] as? [String: Any],
+          JSONSerialization.isValidJSONObject(body) else { return }
+    send(body, WebViewController.webURL(from: envelope["requestedURL"]))
+  }
+}
+
 final class WebViewController: UIViewController, WKNavigationDelegate {
+  static func webURL(from value: Any?) -> URL? {
+    guard let string = value as? String else { return nil }
+    let address = string.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          let components = URLComponents(string: address),
+          let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+          let host = components.host, !host.isEmpty,
+          host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          (0...65535).contains(components.port ?? 0) else { return nil }
+    return components.url
+  }
+
   private let settings: WebViewSettings
   private var retryURL: URL
   private let webView: WKWebView
   private let retryButton = UIButton(type: .system)
+  private let loading = UIActivityIndicatorView(style: .large)
 
-  init(url: URL, settings: WebViewSettings) {
+  init(url: URL, settings: WebViewSettings, script: String = "", onEvent: @escaping ([String: Any], URL?) -> Void = { _, _ in }) {
     self.settings = settings
     retryURL = url
     let configuration = WKWebViewConfiguration()
+    configuration.allowsInlineMediaPlayback = true
+    configuration.mediaTypesRequiringUserActionForPlayback = []
+    if settings.javaScriptEnabled && !script.isEmpty {
+      configuration.userContentController.add(WebEventBridge(origin: url, send: onEvent), name: "iosapp")
+      configuration.userContentController.addUserScript(WKUserScript(source: script,
+        injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
     if #available(iOS 14, *) {
       configuration.defaultWebpagePreferences.allowsContentJavaScript = settings.javaScriptEnabled
     } else {
@@ -80,6 +126,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
     retryButton.addTarget(self, action: #selector(loadPage), for: .touchUpInside)
     retryButton.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(retryButton)
+    loading.color = foreground
+    loading.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(loading)
 
     let safe = view.safeAreaLayoutGuide
     NSLayoutConstraint.activate([
@@ -89,6 +138,8 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
       webView.trailingAnchor.constraint(equalTo: settings.useSafeArea ? safe.trailingAnchor : view.trailingAnchor),
       retryButton.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
       retryButton.centerYAnchor.constraint(equalTo: safe.centerYAnchor),
+      loading.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
+      loading.centerYAnchor.constraint(equalTo: safe.centerYAnchor),
       retryButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
       retryButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
     ])
@@ -119,8 +170,9 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
   }
 
   private func showRetry(at url: URL?) {
+    loading.stopAnimating()
     guard !settings.retryButtonTitle.isEmpty else { return }
-    if let url = url, url.scheme?.lowercased() == "https" { retryURL = url }
+    if let url = Self.webURL(from: url?.absoluteString) { retryURL = url }
     webView.isHidden = true
     retryButton.isHidden = false
   }
@@ -129,6 +181,14 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
     let failure = error as NSError
     if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
     showRetry(at: failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
+  }
+
+  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    loading.startAnimating()
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    loading.stopAnimating()
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,

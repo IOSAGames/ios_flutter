@@ -1,5 +1,5 @@
 #!/bin/bash
-# 用法：bash install_flutter_macos.sh [本地 Flutter 3.29.2 ZIP 的路径]
+# 用法：bash install_flutter_macos.sh [本地 Flutter SDK ZIP 的路径]
 # 省略参数时，优先使用脚本旁的官方文件名，也能识别目录中唯一一个改过名的 ZIP。
 set -euo pipefail
 
@@ -11,7 +11,7 @@ fail() {
 [[ "$(uname -s)" == Darwin ]] || fail "请在 Mac 的终端中运行。"
 [[ $# -le 1 ]] || fail "只需传入一个 ZIP 文件，或省略参数以使用脚本所在目录。"
 
-version=3.29.2
+version=3.50.2
 sdk_parent="$HOME/development"
 sdk="$sdk_parent/flutter-$version"
 case "$(uname -m)" in
@@ -28,10 +28,10 @@ esac
 # SHA-256 来自 Flutter 官方 macOS stable 发布清单。
 if [[ "$cpu" == arm64 ]]; then
   filename="flutter_macos_arm64_${version}-stable.zip"
-  expected=72e1ce7aa3eacf3f8554ba9995cccd732253737cf9cf010c7d8e55f7a0a2a5c2
+  expected=b68ccf5b6632f71ab0c8c7071e9e5017880933a311c164a51c7d03719f7d9578
 else
   filename="flutter_macos_${version}-stable.zip"
-  expected=1b6e7179dd69d08ec791df6dc18c4c9a99e4e0a9ee202ed2f2aa7627871e0967
+  expected=8f88d13c530affd56b358f0ca81468e44c58c9ce74bfc5c1e691766a994227cb
 fi
 script_dir="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 archive="${1:-$script_dir/$filename}"
@@ -59,7 +59,7 @@ if [[ -e "$sdk" || -L "$sdk" ]]; then
   [[ -x "$sdk/bin/flutter" && -x "$dart_binary" ]] ||
     fail "已有目录 $sdk 不像完整的 Flutter SDK，请检查后重试。"
   if [[ "$(cat "$sdk/version" 2>/dev/null)" != "$version" ]] &&
-     ! grep -Eq '"frameworkVersion"[[:space:]]*:[[:space:]]*"3\.29\.2"' "$sdk/bin/cache/flutter.version.json" 2>/dev/null; then
+     [[ "$(plutil -extract frameworkVersion raw -o - "$sdk/bin/cache/flutter.version.json" 2>/dev/null)" != "$version" ]]; then
     fail "已有目录 $sdk 中的 Flutter 版本与 $version 不符，请检查后重试。"
   fi
   [[ "$(file -b "$dart_binary")" == *"$cpu"* ]] ||
@@ -89,7 +89,7 @@ else
   mv "$stage/flutter" "$sdk"
 fi
 
-path_line='export PATH="$HOME/development/flutter-3.29.2/bin:$PATH"'
+path_line="export PATH=\"\$HOME/development/flutter-${version}/bin:\$PATH\""
 touch "$profile"
 if ! grep -Fqx "$path_line" "$profile"; then
   printf '\n%s\n' "$path_line" >> "$profile"
