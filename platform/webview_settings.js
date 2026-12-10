@@ -1,6 +1,4 @@
-part of 'main.dart';
-
-const _webViewSettings = <String, Object>{
+export const webViewSettings = {
   'fullScreen': true,
   'useSafeArea': true,
   'backgroundRGB': 0x000000,

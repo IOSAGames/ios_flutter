@@ -9,7 +9,7 @@ environment:
 
 dependencies:
   cryptography: ^2.9.0
-  dart_eval: 0.8.3
+  quickjs_engine: 0.1.7
   flutter:
     sdk: flutter
   http: 1.6.0
@@ -18,8 +18,6 @@ dependencies:
 dev_dependencies:
   crypto: ^3.0.8
   pointycastle: 4.0.0
-  app_platform:
-    path: tool/evc_api
   flutter_test:
     sdk: flutter
   flutter_lints: ^5.0.0

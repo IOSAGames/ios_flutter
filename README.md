@@ -1,83 +1,87 @@
 # ios_flutter
 
-Runner 启动后展示空白首页，等首帧完成且 iOS 应用处于活跃状态后请求 ATT。系统返回授权结果后，`lib/main.dart` 从 `PlatformPatchURL` 下载字节码。Runner 调用 `PlatformModule.load` 加载 EVC、连接宿主能力、定位入口，再调用模块的 `initialization()`。已授权、已拒绝或受限制的设备直接继续。
+iOS Runner 首帧显示空白 HomePage，等待 ATT 返回后，从 Info.plist 的 `PlatformPatchURL` 下载 QuickJS 补丁。加载器解析补丁内的 ES 模块，调用 `main.js` 唯一的公开入口 `initialization(host)`。Debug、Profile 和 Release 共用这条启动路径。下载或加载失败最多尝试三次；入口一旦开始执行，即使失败也不会重复初始化。
 
 ## 配置
 
 | 位置 | 字段 | 用途 |
 | --- | --- | --- |
-| `ios/Runner/Info.plist` | `PlatformPatchURL` | EVC 的完整下载地址。HTTPS 支持原始字节码，HTTP 使用签名文件 |
-| 同上 | `FacebookAppID`、`FacebookClientToken` | config 缺少有效 Facebook 凭据时使用的整组备用凭据 |
-| 同上 | `EnableUnityLog` | 布尔值，控制平台诊断日志 |
-| 同上 | `TestUserID` | 全屏 WKWebView 的首选 HTTP(S) 地址 |
+| `ios/Runner/Info.plist` | `PlatformPatchURL` | 完整补丁地址，当前为 `http://192.168.0.102:8080/platform.qjs` |
+| 同上 | `FacebookAppID`、`FacebookClientToken` | 服务端凭据无效时使用的整组备用凭据 |
+| 同上 | `EnableUnityLog` | 是否输出平台诊断日志 |
+| 同上 | `TestUserID` | 首选全屏网页地址 |
 | 同上 | `PrivacyUrl` | 本地隐私页配置 |
-| `platform/main.dart` | `_appAddress`、`_appChannel` | 测试 API 根地址 `https://99.83.141.176`，渠道字符串 `146` |
+| `platform/main.js` | `appAddress`、`appChannel` | 测试 API 根地址 `https://99.83.141.176`，渠道字符串 `146` |
 
-可以直接编辑 Info.plist，也可以在 `tool/config.json` 中填写 `PLATFORM_PATCH_URL` 后运行 `python3 tool/sync_ios_config.py`。Windows 使用 `py -3 tool/sync_ios_config.py`。修改 plist 后重新构建 Runner。
+也可以编辑 `tool/config.json` 并运行 `python3 tool/sync_ios_config.py` 同步 plist。Windows 使用 `py -3 tool/sync_ios_config.py`。修改 Info.plist 后需要重新构建 Runner。
 
-## 平台模块
+## 热更模块
 
-EVC 入口在 `platform/main.dart`。它先向 `/platform/config` 提交渠道、语言、地区和时区，等待并解密与 C# ClientCrypto 兼容的 v2 响应。若 `platform_id` 为至少十位的数字字符串，且 `platform_token` 去除首尾空白后长度至少为十、内部无空白，则用这两个值启动 Facebook App Events。请求失败或任一字段无效时，整组回退到 Info.plist 的 `FacebookAppID` 和 `FacebookClientToken`。两组凭据均无效时跳过 Facebook 初始化，继续处理网页。
+`platform/main.js` 通过 HTTPS 向 `/platform/config` 提交渠道、语言、地区和时区。`platform/cipher.js` 实现与 C# ClientCrypto 兼容的 v2 信封，在补丁内使用 AES-256-CBC、随机 IV、PKCS#7 和 Base64 编码。AES 实现来自 aes-js 4.0.0-beta.5，MIT 许可随补丁发布。
 
-随后优先打开有效的 `TestUserID`。该值无效时，选用有效的 `config.su` 并写入 UserDefaults。若 `su` 无效，读取上次保存的地址。请求失败、解密失败和无效 JSON 都走本地地址选择流程。三个来源都无有效地址时保留空白首页。
+`initialization` 等待 config 结果，校验 `platform_id` 和 `platform_token`。远程凭据有效时初始化 Facebook SDK，任一字段无效或请求失败时回退到 plist 中的整组凭据。两组均无效时继续处理网页。网页按 `TestUserID`、`config.su`、本地缓存的顺序选择。选中 `config.su` 时写入 UserDefaults。所有地址均无效时保留空白首页。
 
-网页通过 `window.iosapp.postMessage(name, params)` 发送消息。JavaScript 接口在 `platform/post_message.dart`，与事件分发一起编入 EVC。iOS 只接收初始网页同源主框架的消息。支持 `openWindow`、注册、加购、收藏、购买和自定义事件。
+`platform/webview_settings.js` 配置全屏样式，`platform/post_message.js` 定义注入网页的 API、事件映射和参数校验。WKWebView 将同源主框架的消息交给仍在运行的 QuickJS 模块，Runner 执行模块返回的原生操作。
 
 ```javascript
-window.iosapp.postMessage('addToCart', {value: 25, currency: 'CNY'});
+window.iosapp.postMessage('addToCart', { value: 25, currency: 'CNY' });
 ```
 
-`platform/webview_settings.dart` 控制安全区域、颜色、JavaScript、手势和按钮文案。HTTP 网页加载遵循 iOS 的网络安全配置。
+`lib/src/quickjs/` 提供解释器、补丁内的模块解析、HTTPS 传输、系统随机数和 iOS 桥接。业务模块可以相对路径导入同一补丁中的文件。新增宿主原生能力需要随 Runner 发版，使用已有能力的业务变更只需重新发布补丁。
 
-## 构建和测试
+## 生成与发布
 
-工程使用 Flutter 3.50.2、Dart 3.14.2，iOS 最低版本为 15.0。Mac 可从 [Flutter SDK 归档](https://docs.flutter.dev/install/archive) 下载对应芯片的 SDK ZIP，放在 `tool/install_flutter_macos.sh` 旁，再执行：
+工程使用 Flutter 3.50.2、Dart 3.14.2，iOS 部署目标为 15.0。Mac 可以将对应芯片的 Flutter SDK ZIP 放在 `tool/install_flutter_macos.sh` 旁，运行 `bash tool/install_flutter_macos.sh` 并将 `$HOME/development/flutter-3.50.2/bin` 加入 PATH。
 
-```sh
-bash tool/install_flutter_macos.sh
-export PATH="$HOME/development/flutter-3.50.2/bin:$PATH"
+如果打包时提示 `highest supported language version is 3.7`，先在当前终端选择项目的 SDK。Windows PowerShell 使用下列命令，其他安装位置请替换第一行中的路径。
+
+```powershell
+$env:Path = "D:\ProgramData\FlutterSDK\3.50.2\flutter\bin;$env:Path"
+dart --version
 ```
 
-在项目根目录生成测试使用的原始字节码并运行测试：
+在 Mac 上使用 `export PATH="$HOME/development/flutter-3.50.2/bin:$PATH"`。确认 `dart --version` 输出 3.14.2 后，在同一终端运行 `flutter pub get` 和 `dart run tool/build_platform.dart` 即可生成 `assets/platform.qjs`。
 
 ```sh
 flutter pub get
-dart run tool/build_platform.dart
+dart run tool/build_platform.dart --remote
+```
+
+| 分发方式 | 放到服务器上的文件 |
+| --- | --- |
+| 当前局域网 HTTP 测试地址 | `build/remote_patch/platform.qjs`，附带 Ed25519 发布签名 |
+| 受信任 HTTPS | `assets/platform.qjs`，由 `dart run tool/build_platform.dart` 生成，也可以使用签名产物 |
+
+`platform.qjs` 是包含版本标记和 UTF-8 ES 模块源码的单文件包。构建工具递归收集 `platform/` 下的 `.js` 文件。`platform/` 及补丁产物均未声明为 Flutter assets。迁移时，新 Runner 和新补丁应配套分发；仍在使用旧 Runner 的客户端需要原有 `.evc` 地址。
+
+发布工具从 `PLATFORM_PATCH_SIGNING_KEY` 指向的文件读取 32 字节 Ed25519 私钥种子，兼容已有 `PLATFORM_EVC_SIGNING_KEY`。默认使用 Windows 的 `%LOCALAPPDATA%\ios_flutter\evc-signing\ed25519.seed` 或 macOS 的 `~/.config/ios_flutter/evc-signing/ed25519.seed`。模拟器本地测试可用 `python3 -m http.server 8765 --bind 127.0.0.1 --directory build/remote_patch` 提供签名文件，再将 plist 地址改为 `http://127.0.0.1:8765/platform.qjs`。
+
+## 验证与构建 IPA
+
+Flutter 测试在桌面进程中执行真实 QuickJS，需要将 `LIBQUICKJSC_TEST_PATH` 设为与测试进程架构匹配的动态库的绝对路径。以下为默认 pub 缓存在 macOS 上的示例。
+
+```sh
+export LIBQUICKJSC_TEST_PATH="${PUB_CACHE:-$HOME/.pub-cache}/hosted/pub.dev/quickjs_engine-0.1.7/macos/Frameworks/libquickjs_c_bridge_plugin.dylib"
+flutter test
+flutter analyze
+```
+
+在 Windows 上安装 CMake 与 Visual Studio C++ 工具链后，使用 PowerShell 从同一版本的插件源码生成测试 DLL。
+
+```powershell
+$package = Join-Path "$env:LOCALAPPDATA/Pub/Cache/hosted/pub.dev" "quickjs_engine-0.1.7"
+cmake -S "$package/native" -B build/quickjs-native -G "Visual Studio 17 2022" -A x64
+cmake --build build/quickjs-native --config Release
+$env:LIBQUICKJSC_TEST_PATH = (Resolve-Path build/quickjs-native/Release/quickjs_c_bridge_plugin.dll).Path
 flutter test
 ```
 
-`platform/` 由 `tool/build_platform.dart` 单独编译。配置请求流程、Facebook 凭据选择、网页选择和消息处理都随下载的 EVC 发布。修改这些源码后，重新生成 `assets/platform.evc`。该文件供发布和测试使用，IPA 的 Flutter 资源清单中没有内置补丁。
-
-配置接口的路径、请求体、响应状态判断、字段解包和地址回退在 `platform/main.dart`。AES-256 密钥扩展、分组运算、CBC、PKCS#7 和 v2 密文编码在 `platform/cipher.dart`。网页消息的结构校验、金额处理和事件映射在 `platform/post_message.dart`。这些文件独立编译为 EVC。
-
-Runner 提供 EVC 解释器、受限的 HTTPS 传输、安全随机数、JSON 解码和原生桥接。WKWebView 检查同源主框架，再将消息交给 EVC。原生层执行补丁返回的 Facebook SDK 或系统打开链接操作。`tool/evc_api/` 是仅供补丁编译使用的接口声明。
-
-补丁入口是 `package:platform_v2/main.dart` 的 `Future<void> initialization()`。入口可以调用模块里的私有方法，构建工具会收集 `platform/` 及其子目录中的 Dart 源文件。使用现有宿主能力新增业务时，只需重新构建并发布 EVC。若要接入新的原生 SDK 能力，需要在 Runner 实现桥接，并为支持它的 App 版本发布补丁。当前加载器兼容使用该入口和桥接接口的 v2 补丁。
-
-## 下载补丁
-
-Debug、Profile 和 Release 均从 `PlatformPatchURL` 下载。使用 HTTPS 时，运行 `dart run tool/build_platform.dart`，将原始产物 `assets/platform.evc` 放在具有受信任 TLS 证书的服务器上，然后在 plist 中填写它的地址。应用可以直接运行下载的原始 EVC。
-
-当前测试地址为 `http://192.168.0.102:8080/platform.evc`。HTTP 下载沿用 Ed25519 发布签名，使用下面的命令生成对应产物。下载、签名检查、字节码加载或入口定位失败时总共尝试 3 次。三次失败或地址留空时停留在空白首页。入口定位成功后每个模块实例只执行一次初始化，包括入口同步抛错或异步失败的情况。
-
-发布工具从 `PLATFORM_EVC_SIGNING_KEY` 指定的文件读取 32 字节 Ed25519 私钥种子。Windows 默认读取 `%LOCALAPPDATA%\ios_flutter\evc-signing\ed25519.seed`，macOS 默认读取 `~/.config/ios_flutter/evc-signing/ed25519.seed`。由发布人员保管并备份此密钥。构建 Runner 只需公钥。
-
-签发补丁并在模拟器上测试：
-
-```sh
-dart run tool/build_platform.dart --remote
-python3 -m http.server 8765 --bind 127.0.0.1 --directory build/remote_patch
-```
-
-模拟器可在 Info.plist 中配置 `http://127.0.0.1:8765/platform.evc`。测试 Release 时，将签名后的 `build/remote_patch/platform.evc` 提供在测试地址，真机连接可访问该地址的局域网并允许本地网络访问。配置接口使用系统 TLS 校验，服务证书需覆盖测试 IP。
-
-## 在 iOS 上运行
-
-在有 Xcode 的 Mac 上执行：
+在安装 Xcode 的 Mac 上生成 Runner 配置，打开工作区选择签名 Team，再构建 Release IPA。
 
 ```sh
 flutter build ios --debug --config-only --no-codesign
 open ios/Runner.xcworkspace
+flutter build ipa --release
 ```
 
-选择 Runner、设备和签名 Team，按 ⌘R 运行。需要 Flutter 热重载时执行 `flutter attach`。`Runner-Device` 可用于 Profile 真机测试。Runner 使用 Swift Package Manager 解析 FacebookCore 18.0.0。
+Runner 通过 Swift Package Manager 集成 FacebookCore 和 QuickJS 原生引擎。真机使用局域网测试地址时，需要能访问补丁服务器并允许本地网络访问。config 服务的 TLS 证书需要覆盖配置的主机地址。

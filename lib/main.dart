@@ -5,8 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'src/evc/runtime.dart';
 import 'src/patch_signature.dart';
+import 'src/quickjs/runtime_web.dart'
+    if (dart.library.ffi) 'src/quickjs/runtime.dart';
 
 const _hostChannel = MethodChannel('ios_flutter/host');
 final _platformStartup = PlatformStartup();
@@ -26,6 +27,7 @@ class PlatformStartup {
 
   final String publisherKey;
   Future<void>? _started;
+  PlatformModule? _activeModule;
 
   Future<void> start() => _started ??= _downloadAndInitialize();
 
@@ -40,9 +42,18 @@ class PlatformStartup {
     if (module == null) return;
     try {
       await module.initialization();
+      if (module.handlesWebMessages) _activeModule = module;
     } catch (error) {
       if (enableLog) debugPrint('平台初始化失败：${error.runtimeType}');
+    } finally {
+      if (_activeModule == null) await module.dispose();
     }
+  }
+
+  Future<void> dispose() async {
+    await _started;
+    await _activeModule?.dispose();
+    _activeModule = null;
   }
 
   Future<PlatformModule?> _loadModule(
@@ -54,15 +65,7 @@ class PlatformStartup {
       try {
         final uri = Uri.parse(patchUrl);
         final file = await _downloadPatch(uri);
-        if (uri.scheme == 'https') {
-          try {
-            return PlatformModule.load(ByteData.sublistView(file), runner);
-          } catch (_) {
-            // Older HTTPS distributions append a signature to the bytecode.
-          }
-        }
-        final bytes = await verifySignedEvc(file, publisherKey);
-        return PlatformModule.load(bytes, runner);
+        return await PlatformModule.load(file, runner);
       } catch (error) {
         if (enableLog) debugPrint('补丁下载或加载失败（$attempt/3）：${error.runtimeType}');
       }

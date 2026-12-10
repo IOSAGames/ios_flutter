@@ -1,12 +1,10 @@
-import 'dart:convert';
+import 'dart:async';
 import 'dart:math';
 
-import 'package:dart_eval/dart_eval_bridge.dart';
-import 'package:dart_eval/stdlib/core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:quickjs_engine/quickjs_engine.dart';
 
-import 'contract.dart';
 import 'transport.dart';
 
 const hostChannel = MethodChannel('ios_flutter/host');
@@ -17,91 +15,51 @@ final class RunnerHost {
     : _runner = Map.unmodifiable(configuration);
   final Map<String, String> _runner;
 
-  void bind(Runtime runtime) {
-    final random = Random.secure();
-    runtime
-      ..registerBridgeFunc(bridgeLibrary, 'tryDecodeJson', (rt, _, args) {
-        try {
-          return rt.wrap(
-            jsonDecode(args[0]!.$value as String),
-            recursive: true,
-          );
-        } on FormatException {
-          return $null();
-        }
-      })
-      ..registerBridgeFunc(
-        bridgeLibrary,
-        'randomBytes16',
-        (rt, _, __) => rt.wrap(
-          List.generate(16, (_) => random.nextInt(256)),
-          recursive: true,
-        ),
-      )
-      ..registerBridgeFunc(bridgeLibrary, 'registerPostMessage', (
-        runtime,
-        _,
-        args,
-      ) {
-        final callback = args[0] as EvalCallable;
-        _registerPostMessage((message) {
-          final result = callback.call(runtime, null, [
-            runtime.wrap(message, recursive: true),
-          ]);
-          return Map<String, Object>.from(result!.$reified as Map);
-        });
-        return null;
-      })
-      ..registerBridgeFunc(
-        bridgeLibrary,
-        'readDeviceInfo',
-        (runtime, _, __) => $Future.wrap(
-          _readDeviceInfo().then((info) => runtime.wrap(info, recursive: true)),
-        ),
-      )
-      ..registerBridgeFunc(
-        bridgeLibrary,
-        'sendHttpsPost',
-        (rt, _, args) => $Future.wrap(
-          sendHttpsPost(
-            args[0]!.$value as String,
-            args[1]!.$value as String,
-            args[2]!.$value as String,
-          ).then((response) => rt.wrap(response, recursive: true)),
-        ),
-      )
-      ..registerBridgeFunc(
-        bridgeLibrary,
-        'startupValues',
-        (rt, _, __) => rt.wrap(_startupValues(), recursive: true),
-      )
-      ..registerBridgeFunc(
-        bridgeLibrary,
-        'saveWebAddress',
-        (_, __, args) =>
-            $Future.wrap(_saveWebAddress(args[0]!.$value as String)),
-      )
-      ..registerBridgeFunc(
-        bridgeLibrary,
-        'prepareFacebook',
-        (_, __, args) => $Future.wrap(
-          _prepareFacebook(
-            args[0]!.$value as String,
-            args[1]!.$value as String,
-          ),
-        ),
-      )
-      ..registerBridgeFunc(
-        bridgeLibrary,
-        'presentWebPage',
-        (_, __, args) => $Future.wrap(
-          _presentWebPage(
-            args[0]!.$value as String,
-            Map<String, Object>.from(args[1]!.$reified as Map),
-            args[2]!.$value as String,
-          ),
-        ),
-      );
+  final _random = Random.secure();
+  JSInvokable? _messageHandler;
+  static RunnerHost? _channelOwner;
+  bool get handlesWebMessages => _messageHandler != null;
+  bool _closed = false;
+  int _pending = 0;
+  Completer<void>? _idle;
+
+  Future<T> _track<T>(Future<T> Function() call) {
+    if (_closed) throw StateError('Host closed');
+    _pending++;
+    return Future<T>.sync(call).whenComplete(() {
+      if (--_pending == 0) _idle?.complete();
+    });
+  }
+
+  Map<String, Function> get capabilities => {
+    'randomBytes16': () => List.generate(16, (_) => _random.nextInt(256)),
+    'readDeviceInfo': () => _track(_readDeviceInfo),
+    'sendHttpsPost': (String url, String type, String body) =>
+        _track(() => sendHttpsPost(url, type, body)),
+    'startupValues': _startupValues,
+    'saveWebAddress': (String url) => _track(() => _saveWebAddress(url)),
+    'prepareFacebook': (String id, String token) =>
+        _track(() => _prepareFacebook(id, token)),
+    'parseUrl': _parseUrl,
+    'registerPostMessage': _registerPostMessage,
+    'presentWebPage': (String url, Map settings, String script) => _track(
+      () => _presentWebPage(url, Map<String, Object>.from(settings), script),
+    ),
+  };
+
+  Map<String, Object>? _parseUrl(String value) {
+    try {
+      final uri = Uri.parse(value);
+      return {
+        'url': uri.toString(),
+        'host': uri.host,
+        'scheme': uri.scheme,
+        'port': uri.port,
+        'userInfo': uri.userInfo,
+      };
+    } on FormatException {
+      return null;
+    }
   }
 
   void _logFailure(String operation, Object error) {
@@ -140,16 +98,36 @@ final class RunnerHost {
     'cachedWebAddress': _runner['cachedWebAddress'] ?? '',
   };
 
-  void _registerPostMessage(
-    Map<String, Object> Function(Map<Object?, Object?>) dispatch,
-  ) {
+  void _registerPostMessage(JSInvokable callback) {
+    if (_closed) throw StateError('Host closed');
+    callback.dup();
+    _messageHandler?.free();
+    _messageHandler = callback;
+    _channelOwner = this;
     hostChannel.setMethodCallHandler((call) async {
       if (call.method != 'webMessage') {
         throw MissingPluginException(call.method);
       }
       final body = call.arguments;
-      return body is Map ? dispatch(body) : null;
+      if (body is! Map) return null;
+      return _messageHandler?.invoke([body]);
     });
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    if (identical(_channelOwner, this)) {
+      hostChannel.setMethodCallHandler(null);
+      _channelOwner = null;
+    }
+    _messageHandler?.free();
+    _messageHandler = null;
+    if (_pending > 0) {
+      _idle = Completer<void>();
+      await _idle!.future;
+    }
+    // Let the FFI bridge settle and release any fire-and-forget host promises.
+    await Future<void>.delayed(Duration.zero);
   }
 
   Future<void> _prepareFacebook(String appId, String clientToken) async {

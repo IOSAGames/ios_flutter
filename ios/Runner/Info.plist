@@ -64,7 +64,7 @@
 	<key>FacebookClientToken</key>
 	<string></string>
 	<key>PlatformPatchURL</key>
-	<string>http://192.168.0.102:8080/platform.evc</string>
+	<string>http://192.168.0.102:8080/platform.qjs</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于连接局域网测试服务器，下载应用启动所需的平台模块。</string>
 	<key>NSAppTransportSecurity</key>

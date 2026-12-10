@@ -4,16 +4,15 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:cryptography/cryptography.dart' show Ed25519, SimpleKeyPair;
-import 'package:dart_eval/dart_eval_bridge.dart';
-import 'package:dart_eval/stdlib/core.dart';
+import 'package:quickjs_engine/quickjs_engine.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:ios_flutter/main.dart' as app;
-import 'package:ios_flutter/src/evc/contract.dart';
-import 'package:ios_flutter/src/evc/host_bridge.dart' as bridge;
+import 'package:ios_flutter/src/quickjs/bundle.dart';
+import 'package:ios_flutter/src/quickjs/host_bridge.dart' as bridge;
 
 import 'fixtures/reference_cipher.dart';
 
@@ -28,21 +27,42 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
 
-  test('published EVC matches C# and independent AES-CBC at block boundaries', () async {
-    final bytes = await File('assets/platform.evc').readAsBytes();
-    final runtime = Runtime(ByteData.sublistView(bytes));
-    var nonce = 0;
-    runtime.registerBridgeFunc(bridgeLibrary, 'randomBytes16', (rt, _, __) {
-      return rt.wrap(List.filled(16, ++nonce), recursive: true);
-    });
-    String call(String function, String text) => (runtime.executeLib(
-      'package:platform_v2/main.dart',
-      function,
-      [$String(text)],
-    ) as $String).$value;
+  test('published QuickJS bundle matches C# and independent AES-CBC at block boundaries', () async {
+    final bytes = await File('assets/platform.qjs').readAsBytes();
+    expect(bytes, build.bundlePlatform(build.readPlatformSources()));
+    final modules = decodePlatformBundle(bytes);
+    final runtime = QuickJsRuntime2(moduleHandler: (name) => modules[name]!);
+    runtime.port.listen((_) => runtime.executePendingJob());
+    final linked = runtime.evaluate(
+      """
+import { encryptPayload, decryptPayload } from './cipher.js';
+let nonce = 0;
+globalThis.encrypt = text => encryptPayload(text, Array(16).fill(++nonce));
+globalThis.decrypt = decryptPayload;
+""",
+      name: 'fixture.js',
+      evalFlags: JSEvalFlag.MODULE,
+    );
+    expect(linked.isError, false, reason: linked.stringResult);
+    await linked.rawResult;
+    addTearDown(runtime.dispose);
+    String call(String function, String text) {
+      final result = runtime.evaluate('$function(${jsonEncode(text)})');
+      expect(result.isError, false, reason: result.stringResult);
+      return result.rawResult as String;
+    }
+
     const fixture =
         'c_CC4dI_lKaFNNamXU-WdSW0GmLhTpQczwNAwBgoqbsyd1Kqt1p0xEAmfHgtP_P-Q-45KBvsxsARtz3Uh_BMPyK2fK4izUO0x81uJDSo04doA3UpX5ovuH2rKITorFBC';
-    expect(jsonDecode(call('_decryptPayload', fixture))['player_info_1'], '中文');
+    expect(jsonDecode(call('decrypt', fixture))['player_info_1'], '中文');
+    final standard = base64.encode(
+      base64Url.decode(base64Url.normalize(fixture)),
+    );
+    expect(call('decrypt', standard), call('decrypt', fixture));
+    expect(
+      call('decrypt', '${standard.substring(0, 5)} ${standard.substring(5)}'),
+      '',
+    );
     for (final text in [
       '',
       'a',
@@ -52,23 +72,23 @@ void main() {
       'e' * 32,
       '中文🙂\uFFFD',
     ]) {
-      final encrypted = call('_encryptPayload', text);
+      final encrypted = call('encrypt', text);
       expect(AesCbc.decrypt(_key, encrypted), text);
-      expect(call('_encryptPayload', text), isNot(encrypted));
+      expect(call('encrypt', text), isNot(encrypted));
       final vector = text.isEmpty ? encrypted : AesCbc.encrypt(_key, text);
-      expect(call('_decryptPayload', vector), text);
+      expect(call('decrypt', vector), text);
     }
     final badPadding = base64Url.decode(
       base64Url.normalize(AesCbc.encrypt(_key, 'a')),
     );
     badPadding[15] ^= 15; // Changes the last plaintext padding byte to zero.
-    expect(call('_decryptPayload', base64Url.encode(badPadding)), '');
+    expect(call('decrypt', base64Url.encode(badPadding)), '');
     for (final invalid in ['', 'invalid', '@', 'AAAA===', 'AA']) {
-      expect(call('_decryptPayload', invalid), '');
+      expect(call('decrypt', invalid), '');
     }
   });
 
-  group('downloaded platform.evc', () {
+  group('downloaded platform.qjs', () {
     late HttpServer server;
     late List<String> calls;
     late List<http.Request> requests;
@@ -87,7 +107,7 @@ void main() {
       signer = await Ed25519().newKeyPair();
       publisherKey = base64Encode((await signer.extractPublicKey()).bytes);
       published = await build.signPlatform(
-        await File('assets/platform.evc').readAsBytes(),
+        await File('assets/platform.qjs').readAsBytes(),
         signer,
       );
     });
@@ -106,7 +126,7 @@ void main() {
         await req.response.close();
       });
       runner = {
-        'PlatformPatchURL': 'http://127.0.0.1:${server.port}/platform.evc',
+        'PlatformPatchURL': 'http://127.0.0.1:${server.port}/platform.qjs',
         'PrivacyUrl': 'local',
         'FacebookAppID': 'ignored',
         'FacebookClientToken': 'ignored',
@@ -149,17 +169,21 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
 
-    Future<void> launch() => HttpOverrides.runWithHttpOverrides(
-      () => http.runWithClient(
-        app.PlatformStartup(publisherKey: publisherKey).start,
-        () => MockClient((request) async {
-          calls.add('config');
-          requests.add(request);
-          return reply();
-        }),
-      ),
-      _LoopbackOverrides(),
-    );
+    Future<void> launch() {
+      final startup = app.PlatformStartup(publisherKey: publisherKey);
+      addTearDown(startup.dispose);
+      return HttpOverrides.runWithHttpOverrides(
+        () => http.runWithClient(
+          startup.start,
+          () => MockClient((request) async {
+            calls.add('config');
+            requests.add(request);
+            return reply();
+          }),
+        ),
+        _LoopbackOverrides(),
+      );
+    }
 
     Future<Object?> post(String name, Map<String, Object> parameters) {
       final response = Completer<Object?>();
@@ -226,26 +250,26 @@ void main() {
       },
     );
 
-    test('replacing only the downloaded EVC switches API, cipher key and message mapping', () async {
+    test('replacing only the downloaded QuickJS bundle switches API, cipher key and message mapping', () async {
       const nextKey = 'interop-test-api-key';
       String keyBytes(String secret) =>
           base64Encode(sha256.convert(utf8.encode(secret)).bytes);
       final sources = build.readPlatformSources();
-      sources['main.dart'] = sources['main.dart']!
+      sources['main.js'] = sources['main.js']!
           .replaceFirst('/platform/config', '/alternate/config')
           .replaceFirst(
-            'url, _webViewSettings, _postMessageScript',
-            "url, {'options': _userConfig}, _postMessageScript",
+            'url, webViewSettings, postMessageScript',
+            'url, { ...webViewSettings, options: userConfig }, postMessageScript',
           );
-      sources['cipher.dart'] = sources['cipher.dart']!.replaceFirst(
+      sources['cipher.js'] = sources['cipher.js']!.replaceFirst(
         keyBytes(_key),
         keyBytes(nextKey),
       );
-      sources['post_message.dart'] = sources['post_message.dart']!.replaceFirst(
+      sources['post_message.js'] = sources['post_message.js']!.replaceFirst(
         'fb_mobile_add_to_cart',
         'updated_cart',
       );
-      module = await build.signPlatform(build.compilePlatform(sources), signer);
+      module = await build.signPlatform(build.bundlePlatform(sources), signer);
       reply = () {
         final data = AesCbc.encrypt(nextKey, jsonEncode(config));
         return http.Response(jsonEncode({'data': 'v2:$data'}), 200);

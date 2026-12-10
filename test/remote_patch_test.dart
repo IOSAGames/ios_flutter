@@ -9,7 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'package:ios_flutter/main.dart' as app;
-import 'package:ios_flutter/src/evc/runtime.dart';
+import 'package:ios_flutter/src/quickjs/runtime.dart';
 
 import '../tool/build_platform.dart' as build;
 
@@ -53,7 +53,7 @@ void main() {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     calls = [];
     requests = 0;
-    patchUrl = 'http://127.0.0.1:${server.port}/module.evc';
+    patchUrl = 'http://127.0.0.1:${server.port}/module.qjs';
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       if (call.method == 'getRunnerConfiguration') {
@@ -74,6 +74,7 @@ void main() {
   Future<void> start([HttpOverrides? overrides]) =>
       HttpOverrides.runWithHttpOverrides(() async {
         final startup = app.PlatformStartup(publisherKey: publisherKey);
+        addTearDown(startup.dispose);
         await http.runWithClient(
           () => Future.wait([startup.start(), startup.start()]),
           () => MockClient((_) async => http.Response('', 503)),
@@ -85,30 +86,24 @@ void main() {
     final root = await Directory.systemTemp.createTemp('platform-module-');
     addTearDown(() => root.delete(recursive: true));
     await Directory.fromUri(root.uri.resolve('logic/')).create();
-    await File.fromUri(root.uri.resolve('main.dart')).writeAsString("""
-import 'package:app_platform/src/bridge.dart' as host;
-part 'logic/address.dart';
-Future<void> initialization() async {
-  await _rememberAddress(host.startupValues());
+    await File.fromUri(root.uri.resolve('main.js')).writeAsString("""
+import { remember } from './logic/address.js';
+export async function initialization(host) { await remember(host); }
+""");
+    await File.fromUri(root.uri.resolve('logic/address.js')).writeAsString("""
+export async function remember(host) {
+  await host.saveWebAddress(host.startupValues().TestUserID);
 }
 """);
-    await File.fromUri(root.uri.resolve('logic/address.dart')).writeAsString("""
-part of '../main.dart';
-Future<void> _rememberAddress(Map<String, String> values) async {
-  await host.saveWebAddress(values['TestUserID'] ?? '');
-}
-""");
-    final bytes = ByteData.sublistView(
-      Uint8List.fromList(
-        build.compilePlatform(build.readPlatformSources(root)),
-      ),
-    );
-    final first = PlatformModule.load(bytes, {
+    final bytes = build.bundlePlatform(build.readPlatformSources(root));
+    final first = await PlatformModule.load(bytes, {
       'TestUserID': 'https://one.test',
     });
-    final second = PlatformModule.load(bytes, {
+    final second = await PlatformModule.load(bytes, {
       'TestUserID': 'https://two.test',
     });
+    addTearDown(first.dispose);
+    addTearDown(second.dispose);
     expect(calls, isEmpty);
 
     final initialized = first.initialization();
@@ -126,7 +121,7 @@ Future<void> _rememberAddress(Map<String, String> values) async {
     'missing module entry retries loading without starting business code',
     () async {
       final patch = await build.signPlatform(
-        build.compilePlatform({'main.dart': 'Future<void> other() async {}'}),
+        build.bundlePlatform({'main.js': 'export function other() {}'}),
         signer,
       );
       server.listen((req) async {
@@ -144,12 +139,11 @@ Future<void> _rememberAddress(Map<String, String> values) async {
     'an entry that fails synchronously after a host call runs only once',
     () async {
       final patch = await build.signPlatform(
-        build.compilePlatform({
-          'main.dart': """
-import 'package:app_platform/src/bridge.dart' as host;
-Future<void> initialization() {
+        build.bundlePlatform({
+          'main.js': """
+export function initialization(host) {
   host.saveWebAddress('https://once.test');
-  throw 'failed before returning a Future';
+  throw new Error('failed before returning a Promise');
 }
 """,
         }),
@@ -163,6 +157,34 @@ Future<void> initialization() {
       await start();
       expect(requests, 1);
       expect(calls.map((c) => c.method), [
+        'getRunnerConfiguration',
+        'saveWebAddress',
+      ]);
+    },
+  );
+
+  test(
+    'a rejected initialization Promise runs once and releases its host',
+    () async {
+      final patch = await build.signPlatform(
+        build.bundlePlatform({
+          'main.js': """
+export async function initialization(host) {
+  await host.saveWebAddress('https://async.test');
+  throw new Error('entry failed');
+}
+""",
+        }),
+        signer,
+      );
+      server.listen((req) async {
+        requests++;
+        req.response.add(patch);
+        await req.response.close();
+      });
+      await start();
+      expect(requests, 1);
+      expect(calls.map((call) => call.method), [
         'getRunnerConfiguration',
         'saveWebAddress',
       ]);
@@ -185,7 +207,7 @@ Future<void> initialization() {
       overrides = _LocalTlsOverrides(
         SecurityContext()..setTrustedCertificates(cert),
       );
-      patchUrl = 'https://127.0.0.1:${tlsServer.port}/platform.evc';
+      patchUrl = 'https://127.0.0.1:${tlsServer.port}/platform.qjs';
     });
     tearDown(() => tlsServer.close(force: true));
 
@@ -193,9 +215,9 @@ Future<void> initialization() {
       test(
         signed
             ? 'loads an existing signed file'
-            : 'loads raw EVC using only the URL',
+            : 'loads raw QuickJS bundle using only the URL',
         () async {
-          final raw = await File('assets/platform.evc').readAsBytes();
+          final raw = await File('assets/platform.qjs').readAsBytes();
           final file = signed ? await build.signPlatform(raw, signer) : raw;
           tlsServer.listen((req) async {
             requests++;
@@ -218,7 +240,7 @@ Future<void> initialization() {
       tlsServer.listen((req) async {
         requests++;
         await req.response.redirect(
-          Uri.parse('http://127.0.0.1:${server.port}/platform.evc'),
+          Uri.parse('http://127.0.0.1:${server.port}/platform.qjs'),
         );
       });
       server.listen((req) async {
@@ -232,39 +254,33 @@ Future<void> initialization() {
     });
   });
 
-  test(
-    'two failures then verified remote EVC initializes on the third attempt',
-    () async {
-      final sources = build.readPlatformSources();
-      sources['webview_settings.dart'] = sources['webview_settings.dart']!
-          .replaceFirst(
-            "'closeButtonTitle': ''",
-            "'closeButtonTitle': 'Remote'",
-          );
-      final patch = await build.signPlatform(
-        build.compilePlatform(sources),
-        signer,
-      );
-      server.listen((req) async {
-        requests++;
-        expect(req.uri.path, '/module.evc');
-        if (requests == 1) {
-          req.response.statusCode = 503;
-        } else {
-          req.response.add(requests == 2 ? [1, 2, 3] : patch);
-        }
-        await req.response.close();
-      });
-      await start();
-      expect(requests, 3);
-      expect(calls.map((c) => c.method), [
-        'getRunnerConfiguration',
-        'getDeviceInfo',
-        'presentWebPage',
-      ]);
-      expect(calls.last.arguments['settings']['closeButtonTitle'], 'Remote');
-    },
-  );
+  test('two failures then verified remote QuickJS bundle initializes on the third attempt', () async {
+    final sources = build.readPlatformSources();
+    sources['webview_settings.js'] = sources['webview_settings.js']!
+        .replaceFirst("'closeButtonTitle': ''", "'closeButtonTitle': 'Remote'");
+    final patch = await build.signPlatform(
+      build.bundlePlatform(sources),
+      signer,
+    );
+    server.listen((req) async {
+      requests++;
+      expect(req.uri.path, '/module.qjs');
+      if (requests == 1) {
+        req.response.statusCode = 503;
+      } else {
+        req.response.add(requests == 2 ? [1, 2, 3] : patch);
+      }
+      await req.response.close();
+    });
+    await start();
+    expect(requests, 3);
+    expect(calls.map((c) => c.method), [
+      'getRunnerConfiguration',
+      'getDeviceInfo',
+      'presentWebPage',
+    ]);
+    expect(calls.last.arguments['settings']['closeButtonTitle'], 'Remote');
+  });
 
   test(
     'three failures cancel without running the bundled initializer',
@@ -280,23 +296,34 @@ Future<void> initialization() {
     },
   );
 
-  test(
-    'correctly signed malformed bytecode is retried then cancelled',
-    () async {
-      final malformed = await build.signPlatform([0, 1, 2], signer);
-      server.listen((req) async {
-        requests++;
-        req.response.add(malformed);
-        await req.response.close();
-      });
-      await start();
-      expect(requests, 3);
-      expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
-    },
-  );
+  test('legacy EVC bytes are retried then cancelled', () async {
+    // Prefix of the previous EVC format.
+    final malformed = await build.signPlatform([
+      69,
+      86,
+      67,
+      0,
+      0,
+      0,
+      0,
+      80,
+      0,
+      0,
+      1,
+      148,
+    ], signer);
+    server.listen((req) async {
+      requests++;
+      req.response.add(malformed);
+      await req.response.close();
+    });
+    await start();
+    expect(requests, 3);
+    expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
+  });
 
-  test('unsigned EVC from an older server never runs', () async {
-    final raw = await File('assets/platform.evc').readAsBytes();
+  test('unsigned QuickJS bundle from an older server never runs', () async {
+    final raw = await File('assets/platform.qjs').readAsBytes();
     server.listen((req) async {
       requests++;
       req.response.add(raw);
@@ -308,8 +335,8 @@ Future<void> initialization() {
   });
 
   test('LAN HTTP rejects tampered payloads and other signers before accepting a signed update', () async {
-    patchUrl = 'http://192.168.0.102:8080/platform.evc';
-    final module = await File('assets/platform.evc').readAsBytes();
+    patchUrl = 'http://192.168.0.102:8080/platform.qjs';
+    final module = await File('assets/platform.qjs').readAsBytes();
     final patch = await build.signPlatform(module, signer);
     final changed = [...patch];
     changed[0] ^= 1;

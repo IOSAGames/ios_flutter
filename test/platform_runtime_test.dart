@@ -12,14 +12,15 @@ void main() {
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
 
   test(
-    'the application assets contain no platform sources or EVC modules',
+    'the application assets contain no platform sources or hot-update modules',
     () async {
       final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
       final bundled = manifest.listAssets().where(
         (path) =>
             path.startsWith('platform/') ||
             path.startsWith('packages/app_platform/') ||
-            path.endsWith('.evc'),
+            path.endsWith('.evc') ||
+            path.endsWith('.qjs'),
       );
       expect(bundled, isEmpty);
     },
