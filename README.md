@@ -76,12 +76,18 @@ $env:LIBQUICKJSC_TEST_PATH = (Resolve-Path build/quickjs-native/Release/quickjs_
 flutter test
 ```
 
-在安装 Xcode 的 Mac 上生成 Runner 配置，打开工作区选择签名 Team，再构建 Release IPA。
+在安装 Xcode 的 Mac 上，用项目的 Flutter SDK 生成 Runner 配置。Xcode 的构建脚本从 `ios/Flutter/Generated.xcconfig` 读取 `FLUTTER_ROOT`。切换 SDK 后需要重新生成这份配置，否则 Swift 可能找不到 `FlutterImplicitEngineDelegate`、`FlutterImplicitEngineBridge` 和 `FlutterSceneDelegate`。
 
 ```sh
+export PATH="$HOME/development/flutter-3.50.2/bin:$PATH"
+flutter --version
+flutter precache --ios
+flutter pub get
 flutter build ios --debug --config-only --no-codesign
+grep '^FLUTTER_ROOT=' ios/Flutter/Generated.xcconfig
 open ios/Runner.xcworkspace
-flutter build ipa --release
 ```
+
+确认 `FLUTTER_ROOT` 指向上述 SDK。在 Xcode 的 Runner target 选择签名 Team，即可运行真机 Debug。构建 Release IPA 时在同一终端运行 `flutter build ipa --release`。
 
 Runner 通过 Swift Package Manager 集成 FacebookCore 和 QuickJS 原生引擎。真机使用局域网测试地址时，需要能访问补丁服务器并允许本地网络访问。config 服务的 TLS 证书需要覆盖配置的主机地址。

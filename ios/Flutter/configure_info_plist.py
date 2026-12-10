@@ -7,7 +7,9 @@ from pathlib import Path
 
 def prepare_vm_service(plist):
     mode = os.environ.get("FLUTTER_BUILD_MODE", os.environ.get("CONFIGURATION", "")).lower()
-    publish = mode in ("debug", "profile") and os.environ.get("DISABLE_PORT_PUBLICATION") != "YES"
+    # Match xcode_backend's mode selection, including flavored configurations.
+    publish = ("release" not in mode and ("debug" in mode or "profile" in mode)
+               and os.environ.get("DISABLE_PORT_PUBLICATION") != "YES")
     service = "_dartVmService._tcp"
     description = "允许电脑上的 Flutter 开发工具通过局域网连接此应用以进行调试。"
     services = plist.get("NSBonjourServices", [])
@@ -26,7 +28,11 @@ def prepare_vm_service(plist):
 
 
 def main():
-    plist_path = Path(os.environ["TARGET_BUILD_DIR"]) / os.environ["INFOPLIST_PATH"]
+    # Flutter's embed_and_thin probes BUILT_PRODUCTS_DIR even when Xcode sets
+    # TARGET_BUILD_DIR to a different installation directory.
+    plist_path = Path(os.environ["BUILT_PRODUCTS_DIR"]) / os.environ["INFOPLIST_PATH"]
+    if not plist_path.is_file():
+        return
     original = plist_path.read_bytes()
     plist = plistlib.loads(original)
     updated = plist.copy()
