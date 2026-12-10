@@ -8,7 +8,7 @@ iOS Runner 首帧显示空白 HomePage，等待 ATT 返回后，从 Info.plist �
 | --- | --- | --- |
 | `ios/Runner/Info.plist` | `PlatformPatchURL` | 完整补丁地址，当前为 `http://192.168.0.102:8080/platform.qjs` |
 | 同上 | `FacebookAppID`、`FacebookClientToken` | 服务端凭据无效时使用的整组备用凭据 |
-| 同上 | `EnableDebugLog` | 是否输出平台诊断日志 |
+| 同上 | `EnableDebugLog` | 布尔值，当前测试配置为 YES。Xcode 控制台筛选 `[platform]` 可查看 config 请求、返回体和 Facebook SDK 初始化日志，Debug 和 Release 都读取此开关 |
 | 同上 | `TestUserID` | 首选全屏网页地址 |
 | 同上 | `PrivacyUrl` | 本地隐私页配置 |
 | `platform/main.js` | `appAddress`、`appChannel` | 测试 API 根地址 `http://99.83.141.176`，渠道字符串 `146` |

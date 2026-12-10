@@ -32,8 +32,7 @@ final class RunnerHost {
   }
 
   Map<String, Function> get capabilities => {
-    if (_runner['EnableDebugLog'] == 'true')
-      'log': (String message) => debugPrint('[platform] $message'),
+    if (_runner['EnableDebugLog'] == 'true') 'log': _debugLog,
     'randomBytes16': () => List.generate(16, (_) => _random.nextInt(256)),
     'readDeviceInfo': () => _track(_readDeviceInfo),
     // Published patches call this bridge name for both HTTP and HTTPS URLs.
@@ -65,10 +64,14 @@ final class RunnerHost {
     }
   }
 
-  void _logFailure(String operation, Object error) {
+  void _debugLog(String message) {
     if (_runner['EnableDebugLog'] == 'true') {
-      debugPrint('$operation：${error.runtimeType}');
+      debugPrint('[platform] $message');
     }
+  }
+
+  void _logFailure(String operation, PlatformException error) {
+    _debugLog('$operation（${error.code}）');
   }
 
   Future<Map<String, String>> _readDeviceInfo() async {
@@ -140,8 +143,9 @@ final class RunnerHost {
         'appId': appId,
         'clientToken': clientToken,
       });
+      _debugLog('Facebook SDK 原生初始化调用已完成');
     } on PlatformException catch (error) {
-      _logFailure('Facebook 初始化失败', error);
+      _logFailure('Facebook SDK 初始化失败', error);
     }
   }
 

@@ -84,7 +84,7 @@
 		</dict>
 	</dict>
 	<key>EnableDebugLog</key>
-	<false/>
+	<true/>
 	<key>PrivacyUrl</key>
 	<string></string>
 	<key>NSUserTrackingUsageDescription</key>

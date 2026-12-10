@@ -91,9 +91,14 @@ export async function initialization(host) {
   const config = await requestConfig(host);
   const local = host.startupValues();
   userConfig = readOptions(local, config);
-  const pair = credentials(config.platform_id, config.platform_token) ??
-    credentials(local.FacebookAppID, local.FacebookClientToken);
-  if (pair) await host.prepareFacebook(...pair);
+  const remoteCredentials = credentials(config.platform_id, config.platform_token);
+  const pair = remoteCredentials ?? credentials(local.FacebookAppID, local.FacebookClientToken);
+  if (pair) {
+    host.log?.('Facebook SDK 开始初始化，凭据来源为 ' + (remoteCredentials ? 'config' : 'Info.plist'));
+    await host.prepareFacebook(...pair);
+  } else {
+    host.log?.('Facebook SDK 跳过初始化，config 和 Info.plist 均缺少有效凭据');
+  }
 
   let url = webAddress(host, local.TestUserID);
   if (!url) {

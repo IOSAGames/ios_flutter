@@ -1,9 +1,11 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:ios_flutter/src/quickjs/host_bridge.dart' show hostChannel;
 import 'package:ios_flutter/src/quickjs/runtime.dart';
 
 import '../tool/build_platform.dart' as build;
@@ -26,6 +28,7 @@ void main() {
     http.Response reply, {
     bool enableLog = true,
     String scheme = 'https',
+    Map<String, String> runner = const {},
   }) async {
     final sources = build.readPlatformSources();
     sources['main.js'] = sources['main.js']!.replaceFirst(
@@ -36,7 +39,7 @@ void main() {
       () async {
         final module = await PlatformModule.load(
           build.bundlePlatform(sources),
-          {'EnableDebugLog': enableLog.toString()},
+          {...runner, 'EnableDebugLog': enableLog.toString()},
         );
         try {
           await module.initialization();
@@ -73,8 +76,10 @@ void main() {
       expect(logs, contains('[platform] POST ${request.url} 请求参数 $params'));
       expect(logs, contains('[platform] config 请求体 ${request.body}'));
       expect(logs, contains('[platform] config HTTP 200 返回体 $body'));
-      expect(logs.last, contains('"platform_token":"[REDACTED]"'));
-      expect(logs.last, contains('"player_info_1":"测试"'));
+      final decoded = logs.singleWhere((line) => line.contains('config 解密返回体'));
+      expect(decoded, contains('"platform_token":"[REDACTED]"'));
+      expect(decoded, contains('"player_info_1":"测试"'));
+      expect(logs.last, contains('Facebook SDK 跳过初始化'));
       expect(logs.join(), isNot(contains('secret-value')));
     },
   );
@@ -87,10 +92,78 @@ void main() {
         requests.single.url.toString(),
         'http://example.test/platform/config',
       );
-      expect(logs.last, contains('HTTP 503 返回体 Service unavailable'));
+      expect(
+        logs,
+        contains('[platform] config HTTP 503 返回体 Service unavailable'),
+      );
       await launch(http.Response('', 200), scheme: 'ftp');
       expect(requests, hasLength(1));
-      expect(logs.last, contains('传输失败（无可用响应体） Expected an HTTP or HTTPS URL'));
+      expect(
+        logs,
+        contains(
+          '[platform] config 传输失败（无可用响应体） Expected an HTTP or HTTPS URL',
+        ),
+      );
+    },
+  );
+
+  test(
+    'reports Facebook credential source and the native call outcome',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final ids = <String>[];
+      messenger.setMockMethodCallHandler(hostChannel, (call) async {
+        if (call.method == 'initializeFacebook') {
+          final id = call.arguments['appId'] as String;
+          ids.add(id);
+          if (id == '222222222222') {
+            throw PlatformException(code: 'native_error');
+          }
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(hostChannel, null));
+
+      final encrypted = AesCbc.encrypt(
+        'ios-platform-api-v2',
+        jsonEncode({
+          'platform_id': '111111111111',
+          'platform_token': 'remote-secret-token',
+        }),
+      );
+      await launch(http.Response(jsonEncode({'data': 'v2:$encrypted'}), 200));
+      expect(
+        logs,
+        containsAllInOrder([
+          '[platform] Facebook SDK 开始初始化，凭据来源为 config',
+          '[platform] Facebook SDK 原生初始化调用已完成',
+        ]),
+      );
+      expect(logs.join(), isNot(contains('remote-secret-token')));
+
+      logs.clear();
+      const local = {
+        'FacebookAppID': '222222222222',
+        'FacebookClientToken': 'local-secret-token',
+      };
+      await launch(http.Response('', 503), runner: local);
+      expect(
+        logs,
+        containsAllInOrder([
+          '[platform] Facebook SDK 开始初始化，凭据来源为 Info.plist',
+          '[platform] Facebook SDK 初始化失败（native_error）',
+        ]),
+      );
+      expect(logs.join(), isNot(contains('local-secret-token')));
+      expect(logs.join(), isNot(contains('调用已完成')));
+
+      logs.clear();
+      await launch(http.Response('', 503), runner: local, enableLog: false);
+      expect(ids, ['111111111111', '222222222222', '222222222222']);
+      expect(logs, isEmpty);
     },
   );
 

@@ -41,6 +41,9 @@ class PlatformStartup {
     final module = await _loadModule(patchUrl, runner, enableLog);
     if (module == null) return;
     try {
+      if (enableLog) {
+        debugPrint('[platform] platform.qjs 已加载，开始初始化（EnableDebugLog=YES）');
+      }
       await module.initialization();
       if (module.handlesWebMessages) _activeModule = module;
     } catch (error) {
