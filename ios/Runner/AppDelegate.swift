@@ -10,7 +10,6 @@ import UIKit
   private var trackingWaiters: [FlutterResult] = []
   private var requestingTracking = false
   private var hostChannel: FlutterMethodChannel?
-  private let cachedAddressKey = "platform.lastWebAddress"
 
   override func application(
     _ application: UIApplication,
@@ -44,30 +43,7 @@ import UIKit
       resolveTrackingAuthorization()
 
     case "getRunnerConfiguration":
-      var config: [String: String] = [:]
-      for key in ["TestUserID", "PlatformPatchURL", "PrivacyUrl",
-                  "FacebookAppID", "FacebookClientToken"] {
-        config[key] = Bundle.main.object(forInfoDictionaryKey: key) as? String
-      }
-      config["cachedWebAddress"] = UserDefaults.standard.string(forKey: cachedAddressKey)
-      let enableLog = Bundle.main.object(forInfoDictionaryKey: "EnableDebugLog") as? Bool ?? false
-      config["EnableDebugLog"] = String(enableLog)
-      result(config)
-
-    case "getDeviceInfo":
-      let zone = TimeZone.autoupdatingCurrent
-      let minutes = zone.secondsFromGMT() / 60
-      let offset = String(format: "UTC%@%02d:%02d", minutes < 0 ? "-" : "+", abs(minutes) / 60, abs(minutes) % 60)
-      let language = Locale.preferredLanguages.first ?? "zh-CN"
-      result(["language": language, "region": Locale(identifier: language).regionCode ?? Locale.current.regionCode ?? "CN",
-              "timezone": zone.identifier.isEmpty || zone.identifier == "Local" ? offset : zone.identifier,
-              "offsetMinutes": String(minutes)])
-
-    case "saveWebAddress":
-      if let url = WebViewController.webURL(from: call.arguments) {
-        UserDefaults.standard.set(url.absoluteString, forKey: cachedAddressKey)
-      }
-      result(nil)
+      result(runnerConfiguration())
 
     case "presentWebPage":
       guard let url = WebViewController.webURL(from: arguments["url"]) else {
@@ -117,6 +93,39 @@ import UIKit
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  private func runnerConfiguration() -> [String: String] {
+    let zone = TimeZone.autoupdatingCurrent
+    let language = Locale.preferredLanguages.first ?? Locale.current.identifier
+    var config = [
+      "language": language,
+      "region": Locale(identifier: language).regionCode ?? Locale.current.regionCode ?? "",
+      "timezone": zone.identifier,
+      "offsetMinutes": String(zone.secondsFromGMT() / 60),
+      "EnableDebugLog": String(Bundle.main.object(forInfoDictionaryKey: "EnableDebugLog") as? Bool ?? false),
+    ]
+    for key in ["PlatformPatchURL", "TestUserID", "PrivacyUrl", "FacebookAppID", "FacebookClientToken"] {
+      config[key] = Bundle.main.object(forInfoDictionaryKey: key) as? String
+    }
+    // A module can import values written by older versions of Runner.
+    if let identifier = Bundle.main.bundleIdentifier,
+       let legacy = UserDefaults.standard.persistentDomain(forName: identifier) {
+      for (key, value) in legacy where key.hasPrefix("platform.") {
+        config[key] = value as? String
+      }
+    }
+    config["moduleDataDirectory"] = try? moduleDataDirectory().path
+    return config
+  }
+
+  private func moduleDataDirectory() throws -> URL {
+    let manager = FileManager.default
+    let support = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                  appropriateFor: nil, create: true)
+    let directory = support.appendingPathComponent("PlatformModuleData", isDirectory: true)
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
   }
 
   private func performNativeAction(_ args: [String: Any], requestedURL: URL?) {

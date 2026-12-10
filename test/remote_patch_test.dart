@@ -5,11 +5,9 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 
 import 'package:ios_flutter/main.dart' as app;
-import 'package:ios_flutter/src/quickjs/runtime.dart';
+import 'package:ios_flutter/src/evc/runtime.dart';
 
 import '../tool/build_platform.dart' as build;
 
@@ -53,7 +51,15 @@ void main() {
   late String patchUrl;
   late int requests;
 
+  late List<int> probe;
+  const present =
+      "await host['presentWebPage'](configuration['TestUserID'], {}, '');";
+
   setUpAll(() async {
+    probe = build.compilePlatform({
+      'main.dart':
+          'Future<void> initialization(Map host, Map configuration) async { $present }',
+    });
     signer = await Ed25519().newKeyPair();
     publisherKey = base64Encode((await signer.extractPublicKey()).bytes);
   });
@@ -63,7 +69,7 @@ void main() {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     calls = [];
     requests = 0;
-    patchUrl = 'http://127.0.0.1:${server.port}/module.qjs';
+    patchUrl = 'http://127.0.0.1:${server.port}/module.evc';
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       if (call.method == 'getRunnerConfiguration') {
@@ -85,10 +91,7 @@ void main() {
       HttpOverrides.runWithHttpOverrides(() async {
         final startup = app.PlatformStartup(publisherKey: publisherKey);
         addTearDown(startup.dispose);
-        await http.runWithClient(
-          () => Future.wait([startup.start(), startup.start()]),
-          () => MockClient((_) async => http.Response('', 503)),
-        );
+        await Future.wait([startup.start(), startup.start()]);
         await startup.start();
       }, overrides ?? _LoopbackOverrides(server.port));
 
@@ -103,7 +106,7 @@ void main() {
         calls.add(call);
         return {
           'PlatformPatchURL':
-              'http://127.0.0.1:8080/platform.qjs?token=private',
+              'http://127.0.0.1:8080/platform.evc?token=private',
           'EnableDebugLog': 'true',
         };
       });
@@ -126,20 +129,20 @@ void main() {
     final root = await Directory.systemTemp.createTemp('platform-module-');
     addTearDown(() => root.delete(recursive: true));
     await Directory.fromUri(root.uri.resolve('logic/')).create();
-    await File.fromUri(root.uri.resolve('main.js')).writeAsString("""
-import { remember } from './logic/address.js';
-export async function initialization(host) { await remember(host); }
-""");
-    await File.fromUri(root.uri.resolve('logic/address.js')).writeAsString("""
-export async function remember(host) {
-  await host.saveWebAddress(host.startupValues().TestUserID);
+    await File.fromUri(root.uri.resolve('main.dart')).writeAsString("""
+import 'logic/page.dart';
+Future<void> initialization(Map host, Map configuration) async {
+  await presentPage(host, configuration);
 }
 """);
-    final bytes = build.bundlePlatform(build.readPlatformSources(root));
-    final first = await PlatformModule.load(bytes, {
+    await File.fromUri(root.uri.resolve('logic/page.dart')).writeAsString("""
+Future<void> presentPage(Map host, Map configuration) async { $present }
+""");
+    final bytes = build.compilePlatform(build.readPlatformSources(root));
+    final first = PlatformModule.load(bytes, {
       'TestUserID': 'https://one.test',
     });
-    final second = await PlatformModule.load(bytes, {
+    final second = PlatformModule.load(bytes, {
       'TestUserID': 'https://two.test',
     });
     addTearDown(first.dispose);
@@ -150,8 +153,8 @@ export async function remember(host) {
     expect(identical(initialized, first.initialization()), isTrue);
     await initialized;
     await second.initialization();
-    expect(calls.map((c) => c.method), ['saveWebAddress', 'saveWebAddress']);
-    expect(calls.map((c) => c.arguments), [
+    expect(calls.map((c) => c.method), ['presentWebPage', 'presentWebPage']);
+    expect(calls.map((c) => c.arguments['url']), [
       'https://one.test',
       'https://two.test',
     ]);
@@ -161,7 +164,7 @@ export async function remember(host) {
     'missing module entry retries loading without starting business code',
     () async {
       final patch = await build.signPlatform(
-        build.bundlePlatform({'main.js': 'export function other() {}'}),
+        build.compilePlatform({'main.dart': 'void other() {}'}),
         signer,
       );
       server.listen((req) async {
@@ -179,11 +182,11 @@ export async function remember(host) {
     'an entry that fails synchronously after a host call runs only once',
     () async {
       final patch = await build.signPlatform(
-        build.bundlePlatform({
-          'main.js': """
-export function initialization(host) {
-  host.saveWebAddress('https://once.test');
-  throw new Error('failed before returning a Promise');
+        build.compilePlatform({
+          'main.dart': """
+void initialization(Map host, Map configuration) {
+  host['presentWebPage']('https://once.test', {}, '');
+  throw StateError('failed synchronously');
 }
 """,
         }),
@@ -198,20 +201,21 @@ export function initialization(host) {
       expect(requests, 1);
       expect(calls.map((c) => c.method), [
         'getRunnerConfiguration',
-        'saveWebAddress',
+        'presentWebPage',
       ]);
     },
   );
 
   test(
-    'a rejected initialization Promise runs once and releases its host',
+    'a failed initialization Future runs once and releases its host',
     () async {
       final patch = await build.signPlatform(
-        build.bundlePlatform({
-          'main.js': """
-export async function initialization(host) {
-  await host.saveWebAddress('https://async.test');
-  throw new Error('entry failed');
+        build.compilePlatform({
+          'main.dart':
+              """
+Future<void> initialization(Map host, Map configuration) async {
+  $present
+  throw StateError('entry failed');
 }
 """,
         }),
@@ -226,7 +230,7 @@ export async function initialization(host) {
       expect(requests, 1);
       expect(calls.map((call) => call.method), [
         'getRunnerConfiguration',
-        'saveWebAddress',
+        'presentWebPage',
       ]);
     },
   );
@@ -247,7 +251,7 @@ export async function initialization(host) {
       overrides = _LocalTlsOverrides(
         SecurityContext()..setTrustedCertificates(cert),
       );
-      patchUrl = 'https://127.0.0.1:${tlsServer.port}/platform.qjs';
+      patchUrl = 'https://127.0.0.1:${tlsServer.port}/platform.evc';
     });
     tearDown(() => tlsServer.close(force: true));
 
@@ -255,9 +259,9 @@ export async function initialization(host) {
       test(
         signed
             ? 'loads an existing signed file'
-            : 'loads raw QuickJS bundle using only the URL',
+            : 'loads raw EVC module using only the URL',
         () async {
-          final raw = await File('assets/platform.qjs').readAsBytes();
+          final raw = probe;
           final file = signed ? await build.signPlatform(raw, signer) : raw;
           tlsServer.listen((req) async {
             requests++;
@@ -268,7 +272,6 @@ export async function initialization(host) {
           expect(requests, 1);
           expect(calls.map((c) => c.method), [
             'getRunnerConfiguration',
-            'getDeviceInfo',
             'presentWebPage',
           ]);
         },
@@ -280,7 +283,7 @@ export async function initialization(host) {
       tlsServer.listen((req) async {
         requests++;
         await req.response.redirect(
-          Uri.parse('http://127.0.0.1:${server.port}/platform.qjs'),
+          Uri.parse('http://127.0.0.1:${server.port}/platform.evc'),
         );
       });
       server.listen((req) async {
@@ -294,17 +297,11 @@ export async function initialization(host) {
     });
   });
 
-  test('two failures then verified remote QuickJS bundle initializes on the third attempt', () async {
-    final sources = build.readPlatformSources();
-    sources['webview_settings.js'] = sources['webview_settings.js']!
-        .replaceFirst("'closeButtonTitle': ''", "'closeButtonTitle': 'Remote'");
-    final patch = await build.signPlatform(
-      build.bundlePlatform(sources),
-      signer,
-    );
+  test('two failures then verified remote EVC module initializes on the third attempt', () async {
+    final patch = await build.signPlatform(probe, signer);
     server.listen((req) async {
       requests++;
-      expect(req.uri.path, '/module.qjs');
+      expect(req.uri.path, '/module.evc');
       if (requests == 1) {
         req.response.statusCode = 503;
       } else {
@@ -316,25 +313,21 @@ export async function initialization(host) {
     expect(requests, 3);
     expect(calls.map((c) => c.method), [
       'getRunnerConfiguration',
-      'getDeviceInfo',
       'presentWebPage',
     ]);
-    expect(calls.last.arguments['settings']['closeButtonTitle'], 'Remote');
+    expect(calls.last.arguments['url'], 'https://test.example/');
   });
 
-  test(
-    'three failures cancel without running the bundled initializer',
-    () async {
-      server.listen((req) async {
-        requests++;
-        req.response.statusCode = 404;
-        await req.response.close();
-      });
-      await start();
-      expect(requests, 3);
-      expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
-    },
-  );
+  test('three failures leave the host idle', () async {
+    server.listen((req) async {
+      requests++;
+      req.response.statusCode = 404;
+      await req.response.close();
+    });
+    await start();
+    expect(requests, 3);
+    expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
+  });
 
   test('legacy EVC bytes are retried then cancelled', () async {
     // Prefix of the previous EVC format.
@@ -362,8 +355,8 @@ export async function initialization(host) {
     expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
   });
 
-  test('unsigned QuickJS bundle from an older server never runs', () async {
-    final raw = await File('assets/platform.qjs').readAsBytes();
+  test('unsigned EVC over HTTP never runs', () async {
+    final raw = probe;
     server.listen((req) async {
       requests++;
       req.response.add(raw);
@@ -375,8 +368,8 @@ export async function initialization(host) {
   });
 
   test('LAN HTTP rejects tampered payloads and other signers before accepting a signed update', () async {
-    patchUrl = 'http://192.168.0.102:8080/platform.qjs';
-    final module = await File('assets/platform.qjs').readAsBytes();
+    patchUrl = 'http://192.168.0.102:8080/platform.evc';
+    final module = probe;
     final patch = await build.signPlatform(module, signer);
     final changed = [...patch];
     changed[0] ^= 1;
@@ -394,7 +387,6 @@ export async function initialization(host) {
     expect(requests, 3);
     expect(calls.map((c) => c.method), [
       'getRunnerConfiguration',
-      'getDeviceInfo',
       'presentWebPage',
     ]);
   });

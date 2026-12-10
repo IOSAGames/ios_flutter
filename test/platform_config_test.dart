@@ -3,21 +3,28 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart' show sha256;
-import 'package:quickjs_engine/quickjs_engine.dart';
+import 'package:cryptography/cryptography.dart' show Ed25519, SimpleKeyPair;
+import 'package:dart_eval/dart_eval.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 import 'package:ios_flutter/main.dart' as app;
-import 'package:ios_flutter/src/quickjs/bundle.dart';
-import 'package:ios_flutter/src/quickjs/host_bridge.dart' as bridge;
+import 'package:ios_flutter/src/evc/host_bridge.dart' as bridge;
 
 import 'fixtures/reference_cipher.dart';
 
 import '../tool/build_platform.dart' as build;
 
-class _LoopbackOverrides extends HttpOverrides {}
+class _LoopbackOverrides extends HttpOverrides {
+  _LoopbackOverrides(this.port);
+  final int port;
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      super.createHttpClient(context)
+        ..findProxy = (uri) => 'PROXY 127.0.0.1:$port';
+}
+
+typedef _Reply = ({int status, String body});
 
 const _key = 'ios-platform-api-v2';
 const _su = 'https://web.example/game';
@@ -26,30 +33,19 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
 
-  test('published QuickJS bundle matches C# and independent AES-CBC at block boundaries', () async {
-    final bytes = await File('assets/platform.qjs').readAsBytes();
-    expect(bytes, build.bundlePlatform(build.readPlatformSources()));
-    final modules = decodePlatformBundle(bytes);
-    final runtime = QuickJsRuntime2(moduleHandler: (name) => modules[name]!);
-    runtime.port.listen((_) => runtime.executePendingJob());
-    final linked = runtime.evaluate(
-      """
-import { encryptPayload, decryptPayload } from './cipher.js';
-let nonce = 0;
-globalThis.encrypt = text => encryptPayload(text, Array(16).fill(++nonce));
-globalThis.decrypt = decryptPayload;
-""",
-      name: 'fixture.js',
-      evalFlags: JSEvalFlag.MODULE,
-    );
-    expect(linked.isError, false, reason: linked.stringResult);
-    await linked.rawResult;
-    addTearDown(runtime.dispose);
-    String call(String function, String text) {
-      final result = runtime.evaluate('$function(${jsonEncode(text)})');
-      expect(result.isError, false, reason: result.stringResult);
-      return result.rawResult as String;
-    }
+  test('EVC cipher matches C# and independent AES-CBC at block boundaries', () {
+    final sources = build.readPlatformSources();
+    sources['main.dart'] = """${sources['main.dart']}
+String encrypt(String text) => _encryptPayload(text);
+String decrypt(String text) => _decryptPayload(text);
+""";
+    final bytes = Uint8List.fromList(build.compilePlatform(sources));
+    final runtime = Runtime(bytes.buffer);
+    String call(String name, String text) => runtime.executeLib(
+      'package:platform_v2/main.dart',
+      name,
+      arguments: {'text': text},
+    ) as String;
 
     const fixture =
         'c_CC4dI_lKaFNNamXU-WdSW0GmLhTpQczwNAwBgoqbsyd1Kqt1p0xEAmfHgtP_P-Q-45KBvsxsARtz3Uh_BMPyK2fK4izUO0x81uJDSo04doA3UpX5ovuH2rKITorFBC';
@@ -87,21 +83,28 @@ globalThis.decrypt = decryptPayload;
     }
   });
 
-  group('downloaded platform.qjs', () {
+  group('downloaded platform.evc', () {
     late HttpServer server;
     late List<String> calls;
-    late List<http.Request> requests;
+    late List<({String method, Uri url, String body})> requests;
     late Map<String, String> runner;
     late Map<String, dynamic> config;
-    late http.Response Function() reply;
+    late _Reply Function() reply;
     late Map webPage;
     late Map facebook;
-    late String cached;
+    late File cached;
     late List<int> module;
     late List<int> published;
 
+    late SimpleKeyPair signer;
+    late String publisherKey;
     setUpAll(() async {
-      published = await File('assets/platform.qjs').readAsBytes();
+      signer = await Ed25519().newKeyPair();
+      publisherKey = base64Encode((await signer.extractPublicKey()).bytes);
+      published = await build.signPlatform(
+        build.compilePlatform(build.readPlatformSources()),
+        signer,
+      );
     });
 
     setUp(() async {
@@ -109,16 +112,36 @@ globalThis.decrypt = decryptPayload;
       module = published;
       calls = [];
       requests = [];
-      cached = '';
+      final dataDirectory = await Directory.systemTemp.createTemp(
+        'platform-data-',
+      );
+      addTearDown(() => dataDirectory.delete(recursive: true));
+      cached = File.fromUri(dataDirectory.uri.resolve('lastWebAddress'));
       webPage = facebook = {};
       server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((req) async {
-        calls.add('download');
-        req.response.add(module);
+        if (req.method == 'POST') {
+          calls.add('config');
+          requests.add((
+            method: req.method,
+            url: req.requestedUri,
+            body: await utf8.decoder.bind(req).join(),
+          ));
+          final response = reply();
+          req.response.statusCode = response.status;
+          req.response.add(utf8.encode(response.body));
+        } else {
+          calls.add('download');
+          req.response.add(module);
+        }
         await req.response.close();
       });
       runner = {
-        'PlatformPatchURL': 'http://127.0.0.1:${server.port}/platform.qjs',
+        'moduleDataDirectory': dataDirectory.path,
+        'language': 'zh-CN',
+        'region': 'CN',
+        'timezone': 'Asia/Shanghai',
+        'PlatformPatchURL': 'http://127.0.0.1:${server.port}/platform.evc',
         'PrivacyUrl': 'local',
         'FacebookAppID': 'ignored',
         'FacebookClientToken': 'ignored',
@@ -131,23 +154,15 @@ globalThis.decrypt = decryptPayload;
       };
       reply = () {
         final data = AesCbc.encrypt(_key, jsonEncode(jsonEncode(config)));
-        return http.Response(jsonEncode({'data': 'v2:$data'}), 200);
+        return (body: jsonEncode({'data': 'v2:$data'}), status: 200);
       };
       messenger.setMockMethodCallHandler(bridge.hostChannel, (call) async {
         calls.add(call.method);
         switch (call.method) {
           case 'getRunnerConfiguration':
-            return {...runner, 'cachedWebAddress': cached};
-          case 'getDeviceInfo':
-            return {
-              'language': 'zh-CN',
-              'region': 'CN',
-              'timezone': 'Asia/Shanghai',
-            };
+            return runner;
           case 'initializeFacebook':
             facebook = call.arguments as Map;
-          case 'saveWebAddress':
-            cached = call.arguments as String;
           case 'presentWebPage':
             webPage = call.arguments as Map;
         }
@@ -162,18 +177,11 @@ globalThis.decrypt = decryptPayload;
     });
 
     Future<void> launch() {
-      final startup = app.PlatformStartup();
+      final startup = app.PlatformStartup(publisherKey: publisherKey);
       addTearDown(startup.dispose);
       return HttpOverrides.runWithHttpOverrides(
-        () => http.runWithClient(
-          startup.start,
-          () => MockClient((request) async {
-            calls.add('config');
-            requests.add(request);
-            return reply();
-          }),
-        ),
-        _LoopbackOverrides(),
+        startup.start,
+        _LoopbackOverrides(server.port),
       );
     }
 
@@ -201,14 +209,16 @@ globalThis.decrypt = decryptPayload;
         expect(calls, [
           'getRunnerConfiguration',
           'download',
-          'getDeviceInfo',
           'config',
           'initializeFacebook',
           'presentWebPage',
         ]);
         final request = requests.single;
         expect(request.method, 'POST');
-        expect(request.url.toString(), 'http://99.83.141.176/platform/config');
+        expect(
+          request.url.toString(),
+          'http://99.83.141.176/api/platform/config',
+        );
         final payload = jsonDecode(request.body)['payload'] as String;
         expect(payload, startsWith('v2:'));
         expect(jsonDecode(AesCbc.decrypt(_key, payload.substring(3))), {
@@ -242,33 +252,33 @@ globalThis.decrypt = decryptPayload;
       },
     );
 
-    test('replacing only the downloaded QuickJS bundle switches API, cipher key and message mapping', () async {
+    test('replacing only the downloaded EVC switches API, cipher key and message mapping', () async {
       const nextKey = 'interop-test-api-key';
       String keyBytes(String secret) =>
           base64Encode(sha256.convert(utf8.encode(secret)).bytes);
       final sources = build.readPlatformSources();
-      sources['main.js'] = sources['main.js']!
+      sources['main.dart'] = sources['main.dart']!
           .replaceFirst('/platform/config', '/alternate/config')
           .replaceFirst(
-            'url, webViewSettings, postMessageScript',
-            'url, { ...webViewSettings, options: userConfig }, postMessageScript',
+            'url, _webViewSettings, _postMessageScript',
+            "url, {..._webViewSettings, 'options': _userConfig}, _postMessageScript",
           );
-      sources['cipher.js'] = sources['cipher.js']!.replaceFirst(
+      sources['cipher.dart'] = sources['cipher.dart']!.replaceFirst(
         keyBytes(_key),
         keyBytes(nextKey),
       );
-      sources['post_message.js'] = sources['post_message.js']!.replaceFirst(
+      sources['post_message.dart'] = sources['post_message.dart']!.replaceFirst(
         'fb_mobile_add_to_cart',
         'updated_cart',
       );
-      module = build.bundlePlatform(sources);
+      module = await build.signPlatform(build.compilePlatform(sources), signer);
       reply = () {
         final data = AesCbc.encrypt(nextKey, jsonEncode(config));
-        return http.Response(jsonEncode({'data': 'v2:$data'}), 200);
+        return (body: jsonEncode({'data': 'v2:$data'}), status: 200);
       };
       await launch();
       final request = requests.single;
-      expect(request.url.path, '/alternate/config');
+      expect(request.url.path, '/api/alternate/config');
       final payload = jsonDecode(request.body)['payload'] as String;
       expect(
         jsonDecode(AesCbc.decrypt(nextKey, payload.substring(3)))['channel'],
@@ -293,14 +303,12 @@ globalThis.decrypt = decryptPayload;
         runner['TestUserID'] = 'not a URL';
         config['platform_id'] = 'invalid-id';
         await launch();
-        expect(cached, _su);
+        expect(await cached.readAsString(), _su);
         expect(webPage['url'], _su);
         expect(calls, [
           'getRunnerConfiguration',
           'download',
-          'getDeviceInfo',
           'config',
-          'saveWebAddress',
           'presentWebPage',
         ]);
         calls.clear();
@@ -311,12 +319,11 @@ globalThis.decrypt = decryptPayload;
         expect(calls, [
           'getRunnerConfiguration',
           'download',
-          'getDeviceInfo',
           'config',
           'presentWebPage',
         ]);
         expect(webPage['url'], _su);
-        expect(cached, _su);
+        expect(await cached.readAsString(), _su);
       },
     );
 
@@ -353,18 +360,20 @@ globalThis.decrypt = decryptPayload;
     );
 
     test(
-      'bad HTTP, ciphertext and JSON use plist credentials and the cached URL',
+      'bad responses use plist credentials and the previous UserDefaults cache',
       () async {
         runner['FacebookAppID'] = '987654321098765';
         runner['FacebookClientToken'] = 'local-client-token';
-        cached = _su;
+        runner['platform.lastWebAddress'] = _su;
         for (final response in [
-          http.Response('', 503),
-          http.Response('broken', 200),
-          http.Response('{"data":"v2:invalid"}', 200),
-          http.Response(
-            jsonEncode({'data': 'v2:${AesCbc.encrypt(_key, 'invalid json')}'}),
-            200,
+          (body: '', status: 503),
+          (body: 'broken', status: 200),
+          (body: '{"data":"v2:invalid"}', status: 200),
+          (
+            body: jsonEncode({
+              'data': 'v2:${AesCbc.encrypt(_key, 'invalid json')}',
+            }),
+            status: 200,
           ),
         ]) {
           calls.clear();
@@ -379,7 +388,6 @@ globalThis.decrypt = decryptPayload;
           expect(calls, [
             'getRunnerConfiguration',
             'download',
-            'getDeviceInfo',
             'config',
             'initializeFacebook',
             'presentWebPage',
@@ -403,14 +411,9 @@ globalThis.decrypt = decryptPayload;
       () async {
         config = {'su': 'https://example.test:99999/path'};
         runner['TestUserID'] = 'https://bad host';
-        cached = 'file:///private/data';
+        await cached.writeAsString('file:///private/data');
         await launch();
-        expect(calls, [
-          'getRunnerConfiguration',
-          'download',
-          'getDeviceInfo',
-          'config',
-        ]);
+        expect(calls, ['getRunnerConfiguration', 'download', 'config']);
       },
     );
   });

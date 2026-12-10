@@ -5,9 +5,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'src/evc/runtime.dart';
 import 'src/patch_signature.dart';
-import 'src/quickjs/runtime_web.dart'
-    if (dart.library.ffi) 'src/quickjs/runtime.dart';
 
 const _hostChannel = MethodChannel('ios_flutter/host');
 final _platformStartup = PlatformStartup();
@@ -42,7 +41,7 @@ class PlatformStartup {
     if (module == null) return;
     try {
       if (enableLog) {
-        debugPrint('[platform] platform.qjs 已加载，开始初始化（EnableDebugLog=YES）');
+        debugPrint('[platform] platform.evc 已加载，开始初始化（EnableDebugLog=YES）');
       }
       await module.initialization();
       if (module.handlesWebMessages) _activeModule = module;
@@ -71,7 +70,16 @@ class PlatformStartup {
         uri = Uri.parse(patchUrl);
         final file = await _downloadPatch(uri);
         stage = '加载';
-        return await PlatformModule.load(file, runner);
+        if (uri.scheme == 'https') {
+          try {
+            // Trusted HTTPS can serve raw EVC or a signed distribution.
+            return PlatformModule.load(file, runner);
+          } on FormatException {
+            // Signed files contain trailing bytes beyond the EVC payload.
+          }
+        }
+        final payload = await verifySignedPatch(file, publisherKey);
+        return PlatformModule.load(payload, runner);
       } on SocketException catch (error) {
         if (enableLog) {
           debugPrint(

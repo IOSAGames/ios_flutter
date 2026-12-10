@@ -1,100 +1,134 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
-import 'package:ios_flutter/src/quickjs/host_bridge.dart' show hostChannel;
-import 'package:ios_flutter/src/quickjs/runtime.dart';
+import 'package:ios_flutter/src/evc/runtime.dart';
 
 import '../tool/build_platform.dart' as build;
 import 'fixtures/reference_cipher.dart';
 
+class _LoopbackNetwork extends HttpOverrides {
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      super.createHttpClient(context)..findProxy = (_) => 'DIRECT';
+}
+
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  const channel = MethodChannel('ios_flutter/host');
+  final messenger =
+      TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+  late HttpServer server;
+  late List<int> program;
+  late int status;
+  String? responseBody;
   late List<String> logs;
-  late List<http.Request> requests;
+  late List<({Uri url, String body})> requests;
+  late List<MethodCall> calls;
+
+  List<int> compile(String address) {
+    final sources = build.readPlatformSources();
+    sources['main.dart'] = sources['main.dart']!.replaceFirst(
+      RegExp("const _appAddress = '[^']+';"),
+      "const _appAddress = '$address';",
+    );
+    return build.compilePlatform(sources);
+  }
+
+  setUpAll(() async {
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    program = compile('http://127.0.0.1:${server.port}');
+    server.listen((request) async {
+      requests.add((
+        url: request.requestedUri,
+        body: await utf8.decoder.bind(request).join(),
+      ));
+      final body = responseBody;
+      if (body == null) {
+        // Close the connection before a single response header reaches the VM.
+        (await request.response.detachSocket(writeHeaders: false)).destroy();
+      } else {
+        request.response.statusCode = status;
+        request.response.add(utf8.encode(body));
+        await request.response.close();
+      }
+    });
+  });
+  tearDownAll(() => server.close(force: true));
 
   setUp(() {
     logs = [];
     requests = [];
-    final original = debugPrint;
-    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
-    addTearDown(() => debugPrint = original);
+    calls = [];
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'initializeFacebook' &&
+          call.arguments['appId'] == '222222222222') {
+        throw PlatformException(code: 'native_error');
+      }
+      return null;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
   });
 
   Future<void> launch(
-    http.Response reply, {
+    String? body, {
+    int statusCode = 200,
     bool enableLog = true,
-    String scheme = 'https',
     Map<String, String> runner = const {},
-    http.Client Function()? clientFactory,
+    List<int>? bytecode,
   }) async {
-    final sources = build.readPlatformSources();
-    sources['main.js'] = sources['main.js']!.replaceFirst(
-      RegExp("const appAddress = '[^']+';"),
-      "const appAddress = '$scheme://example.test';",
-    );
-    await http.runWithClient(
-      () async {
-        final module = await PlatformModule.load(
-          build.bundlePlatform(sources),
-          {...runner, 'EnableDebugLog': enableLog.toString()},
+    responseBody = body;
+    status = statusCode;
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final module = PlatformModule.load(bytecode ?? program, {
+        ...runner,
+        'EnableDebugLog': enableLog.toString(),
+        'language': 'zh-CN',
+        'region': 'CN',
+        'timezone': 'Local',
+        'offsetMinutes': '330',
+      });
+      try {
+        await runZoned(
+          module.initialization,
+          zoneSpecification: ZoneSpecification(
+            print: (_, _, _, message) => logs.add(message),
+          ),
         );
-        try {
-          await module.initialization();
-        } finally {
-          await module.dispose();
-        }
-      },
-      clientFactory ??
-          () => MockClient((request) async {
-            requests.add(request);
-            return reply;
-          }),
-    );
+      } finally {
+        await module.dispose();
+      }
+    }, _LoopbackNetwork());
   }
 
   test(
-    'a rejected config POST still initializes Facebook and presents TestUserID',
+    'a failed config POST still initializes Facebook and presents TestUserID',
     () async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      final calls = <MethodCall>[];
-      messenger.setMockMethodCallHandler(hostChannel, (call) async {
-        calls.add(call);
-        return null;
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(hostChannel, null));
       await launch(
-        http.Response('', 200),
+        null,
         runner: const {
           'FacebookAppID': '111111111111',
           'FacebookClientToken': 'local-test-token',
           'TestUserID': 'https://web.example/test.html',
         },
-        clientFactory: () => MockClient((request) async {
-          requests.add(request);
-          throw StateError('HTTP client is unavailable');
-        }),
       );
       expect(requests, hasLength(1));
       expect(
         logs,
         containsAllInOrder([
           contains('config 请求体'),
-          allOf(
-            contains('config 发送 POST 失败'),
-            contains('HTTP client is unavailable'),
-          ),
+          contains('config 发送 POST 失败'),
           contains('凭据来源为 Info.plist'),
         ]),
       );
       expect(calls.map((call) => call.method), [
-        'getDeviceInfo',
         'initializeFacebook',
         'presentWebPage',
       ]);
@@ -115,13 +149,14 @@ void main() {
         jsonEncode(config),
       );
       final body = jsonEncode({'data': 'v2:$encrypted'});
-      await launch(http.Response(body, 200));
+      await launch(body);
       final request = requests.single;
       final payload = jsonDecode(request.body)['payload'] as String;
       final params = AesCbc.decrypt(
         'ios-platform-api-v2',
         payload.substring(3),
       );
+      expect(jsonDecode(params)['timezone'], 'UTC+05:30');
       expect(logs, contains('[platform] POST ${request.url} 请求参数 $params'));
       expect(logs, contains('[platform] config 请求体 ${request.body}'));
       expect(logs, contains('[platform] config HTTP 200 返回体 $body'));
@@ -136,16 +171,13 @@ void main() {
   test(
     'sends config over HTTP and distinguishes unsupported schemes',
     () async {
-      await launch(http.Response('Service unavailable', 503), scheme: 'http');
-      expect(
-        requests.single.url.toString(),
-        'http://example.test/platform/config',
-      );
+      await launch('Service unavailable', statusCode: 503);
+      expect(requests.single.url.path, '/platform/config');
       expect(
         logs,
         contains('[platform] config HTTP 503 返回体 Service unavailable'),
       );
-      await launch(http.Response('', 200), scheme: 'ftp');
+      await launch('', bytecode: compile('ftp://127.0.0.1:${server.port}'));
       expect(requests, hasLength(1));
       expect(
         logs,
@@ -159,23 +191,6 @@ void main() {
   test(
     'reports Facebook credential source and the native call outcome',
     () async {
-      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      final ids = <String>[];
-      messenger.setMockMethodCallHandler(hostChannel, (call) async {
-        if (call.method == 'initializeFacebook') {
-          final id = call.arguments['appId'] as String;
-          ids.add(id);
-          if (id == '222222222222') {
-            throw PlatformException(code: 'native_error');
-          }
-        }
-        return null;
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(hostChannel, null));
-
       final encrypted = AesCbc.encrypt(
         'ios-platform-api-v2',
         jsonEncode({
@@ -183,7 +198,7 @@ void main() {
           'platform_token': 'remote-secret-token',
         }),
       );
-      await launch(http.Response(jsonEncode({'data': 'v2:$encrypted'}), 200));
+      await launch(jsonEncode({'data': 'v2:$encrypted'}));
       expect(
         logs,
         containsAllInOrder([
@@ -198,7 +213,7 @@ void main() {
         'FacebookAppID': '222222222222',
         'FacebookClientToken': 'local-secret-token',
       };
-      await launch(http.Response('', 503), runner: local);
+      await launch('', statusCode: 503, runner: local);
       expect(
         logs,
         containsAllInOrder([
@@ -210,7 +225,10 @@ void main() {
       expect(logs.join(), isNot(contains('调用已完成')));
 
       logs.clear();
-      await launch(http.Response('', 503), runner: local, enableLog: false);
+      await launch('', statusCode: 503, runner: local, enableLog: false);
+      final ids = calls
+          .where((call) => call.method == 'initializeFacebook')
+          .map((call) => call.arguments['appId']);
       expect(ids, ['111111111111', '222222222222', '222222222222']);
       expect(logs, isEmpty);
     },
@@ -219,7 +237,7 @@ void main() {
   test(
     'logging disabled sends the request without printing API data',
     () async {
-      await launch(http.Response('', 204), enableLog: false);
+      await launch('', statusCode: 204, enableLog: false);
       expect(requests, hasLength(1));
       expect(logs, isEmpty);
     },

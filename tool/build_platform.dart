@@ -2,8 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cryptography/cryptography.dart';
-
-import 'package:ios_flutter/src/quickjs/bundle.dart';
+import 'package:dart_eval/dart_eval.dart' show Compiler;
+import 'package:ios_flutter/src/evc/contract.dart';
 import 'package:ios_flutter/src/patch_signature.dart' show platformPublisherKey;
 
 Future<void> main(List<String> arguments) async {
@@ -13,16 +13,16 @@ Future<void> main(List<String> arguments) async {
     exitCode = 64;
     return;
   }
-  final bytes = bundlePlatform(readPlatformSources());
+  final bytes = compilePlatform(readPlatformSources());
   final signed = remote
       ? await signPlatform(bytes, await _publisherKeyPair())
       : null;
-  final asset = File('assets/platform.qjs');
+  final asset = File('build/platform/platform.evc');
   asset.parent.createSync(recursive: true);
   asset.writeAsBytesSync(bytes);
   stdout.writeln('Generated ${asset.path}');
   if (signed != null) {
-    final distribution = File('build/remote_patch/platform.qjs');
+    final distribution = File('build/remote_patch/platform.evc');
     distribution.parent.createSync(recursive: true);
     distribution.writeAsBytesSync(signed);
     stdout.writeln('Signed ${distribution.path}');
@@ -63,22 +63,16 @@ Map<String, String> readPlatformSources([Directory? directory]) {
       .whereType<File>();
   return {
     for (final file in files)
-      if (file.path.endsWith('.js'))
+      if (file.path.endsWith('.dart'))
         Uri.decodeComponent(file.uri.path.substring(root.uri.path.length)): file
             .readAsStringSync()
             .replaceAll('\r\n', '\n'),
   };
 }
 
-List<int> bundlePlatform(Map<String, String> sources) {
-  if (!sources.containsKey('main.js')) {
-    throw const FormatException('Missing main.js');
+List<int> compilePlatform(Map<String, String> sources) {
+  if (!sources.containsKey('main.dart')) {
+    throw const FormatException('Missing main.dart');
   }
-  final names = sources.keys.toList()..sort();
-  return utf8.encode(
-    jsonEncode({
-      'format': platformBundleFormat,
-      'modules': {for (final name in names) name: sources[name]},
-    }),
-  );
+  return Compiler().compile({modulePackage: sources}).write();
 }

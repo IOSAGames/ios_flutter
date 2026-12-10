@@ -253,7 +253,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\n/usr/bin/python3 \"$SRCROOT/Flutter/configure_info_plist.py\"\n/bin/sh \"$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh\" embed_and_thin\n";
+			shellScript = "set -e\n/usr/bin/python3 \"$SRCROOT/Flutter/configure_info_plist.py\"\n/bin/sh \"$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh\" embed_and_thin\n/usr/bin/python3 \"$SRCROOT/Flutter/check_platform_resources.py\" \"$TARGET_BUILD_DIR/$WRAPPER_NAME\"\n";
 		};
 		9740EEB61CF901F6004384FC /* Run Script */ = {
 			isa = PBXShellScriptBuildPhase;

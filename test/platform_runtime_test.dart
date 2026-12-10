@@ -1,8 +1,10 @@
 import 'dart:async';
 
+import 'package:dart_eval/dart_eval.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ios_flutter/main.dart' as app;
+import 'package:ios_flutter/src/evc/host_bridge.dart';
 import 'package:material_ui/material_ui.dart';
 
 const channel = MethodChannel('ios_flutter/host');
@@ -10,6 +12,18 @@ const channel = MethodChannel('ios_flutter/host');
 void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+
+  test('the module can call only the Facebook and WebView host primitives', () {
+    final runtime = Runtime(Uint8List(0).buffer);
+    expect(
+      RunnerHost(runtime).capabilities.keys,
+      unorderedEquals([
+        'initializeFacebook',
+        'presentWebPage',
+        'registerPostMessage',
+      ]),
+    );
+  });
 
   test(
     'the application assets contain no platform sources or hot-update modules',
