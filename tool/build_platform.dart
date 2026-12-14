@@ -1,46 +1,92 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
-import 'package:dart_eval/dart_eval.dart' show Compiler;
+import 'package:dart_eval/dart_eval.dart' show Compiler, Program;
 import 'package:ios_flutter/src/evc/contract.dart';
 import 'package:ios_flutter/src/patch_signature.dart' show platformPublisherKey;
 
 import 'platform_files.dart';
+import 'sync_ios_config.dart' show prepareIosConfig, readIosConfig;
 
-const rawPlatformPath = 'build/platform/platform.evc';
-const signedPlatformPath = 'build/remote_patch/platform.evc';
+enum PlatformTarget {
+  app('platform_app', 'platform.evc'),
+  hot('platform_hot', 'platform_hot.evc');
+
+  const PlatformTarget(this.directory, this.filename);
+  final String directory;
+  final String filename;
+}
 
 Future<void> main(List<String> arguments) async {
-  final remote = arguments.length == 1 && arguments.single == '--remote';
-  if (arguments.isNotEmpty && !remote) {
-    stderr.writeln('Usage: dart run tool/build_platform.dart [--remote]');
+  if (arguments.any((arg) => !const {'--hot', '--remote'}.contains(arg))) {
+    stderr.writeln(
+      'Usage: dart run tool/build_platform.dart [--hot] [--remote]',
+    );
     exitCode = 64;
     return;
   }
-  await withPlatformBuildLock(Directory.current, () async {
-    final (:raw, :signed) = await buildPlatformArtifacts(
-      readPlatformSources(),
-      sign: remote,
+  try {
+    await buildPlatforms(
+      File.fromUri(Platform.script).parent.parent,
+      hotOnly: arguments.contains('--hot'),
+      sign: arguments.contains('--remote'),
     );
-    final asset = File(rawPlatformPath);
-    final distribution = File(signedPlatformPath);
-    writePlatformFiles({asset: raw, if (signed != null) distribution: signed});
-    stdout.writeln('Generated ${asset.path}');
-    if (signed != null) stdout.writeln('Signed ${distribution.path}');
-  });
+  } catch (error) {
+    stderr.writeln('EVC build failed ($error)');
+    exitCode = 1;
+  }
 }
 
-Future<({List<int> raw, List<int>? signed})> buildPlatformArtifacts(
-  Map<String, String> sources, {
-  required bool sign,
-}) async {
-  final raw = compilePlatform(sources);
-  final signed = sign
-      ? await signPlatform(raw, await _publisherKeyPair())
+/// Both modules deliberately share the Runner's internal package and entrypoint.
+/// Only the source directory and output filename vary.
+Future<void> buildPlatforms(
+  Directory root, {
+  bool syncConfig = false,
+  bool hotOnly = false,
+  bool sign = false,
+}) => withPlatformBuildLock(root, () async {
+  final base = root.absolute.uri;
+  final config = readIosConfig(root);
+  final changes = syncConfig ? prepareIosConfig(root, config) : null;
+  final signer = sign || config.patchUri?.scheme == 'http'
+      ? await _publisherKeyPair()
       : null;
-  return (raw: raw, signed: signed);
-}
+  final outputs = <File, List<int>>{};
+  for (final target in PlatformTarget.values) {
+    if (hotOnly && target != PlatformTarget.hot) continue;
+    final sources = readPlatformSources(
+      Directory.fromUri(base.resolve(target.directory)),
+    );
+    if (target == PlatformTarget.hot && changes != null) {
+      sources['main.dart'] = changes.hotSource.replaceAll('\r\n', '\n');
+    }
+    final raw = compilePlatform(sources);
+    final program = Program.read(Uint8List.fromList(raw).buffer);
+    if (!program.typedProgram.exports.any(
+      (entry) =>
+          entry.library == moduleLibrary && entry.name == moduleEntrypoint,
+    )) {
+      throw FormatException(
+        'Missing $moduleEntrypoint entrypoint in ${target.directory}/main.dart',
+      );
+    }
+    File output(String folder) =>
+        File.fromUri(base.resolve('build/$folder/${target.filename}'));
+    outputs[output('platform')] = raw;
+    if (signer != null) {
+      outputs[output('remote_patch')] = await signPlatform(raw, signer);
+    }
+  }
+  writePlatformFiles({...?changes?.files, ...outputs});
+  if (changes != null) {
+    stdout.writeln('Updated ios/Runner/Info.plist and platform_hot/main.dart');
+  }
+  for (final file in outputs.keys) {
+    stdout.writeln('Generated ${file.path}');
+  }
+});
 
 Future<SimpleKeyPair> _publisherKeyPair() async {
   final env = Platform.environment;
@@ -70,7 +116,7 @@ Future<List<int>> signPlatform(List<int> bytes, SimpleKeyPair keyPair) async {
 }
 
 Map<String, String> readPlatformSources([Directory? directory]) {
-  final root = (directory ?? Directory('platform')).absolute;
+  final root = (directory ?? Directory(PlatformTarget.hot.directory)).absolute;
   final files = root
       .listSync(recursive: true, followLinks: false)
       .whereType<File>();

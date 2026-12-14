@@ -12,6 +12,18 @@ struct WebViewSettings: Decodable {
   let closeButtonTitle: String
   let retryButtonTitle: String
 
+  init(hostCloseButton: Bool) {
+    fullScreen = true
+    useSafeArea = true
+    backgroundRGB = 0x000000
+    controlsRGB = 0xFFFFFF
+    lightStatusBar = true
+    javaScriptEnabled = true
+    backForwardGestures = true
+    closeButtonTitle = hostCloseButton ? "Close" : ""
+    retryButtonTitle = "Retry"
+  }
+
   init?(_ arguments: Any?) {
     guard let values = arguments as? [String: Any],
           JSONSerialization.isValidJSONObject(values),
@@ -57,7 +69,50 @@ final class WebEventBridge: NSObject, WKScriptMessageHandler {
   }
 }
 
-final class WebViewController: UIViewController, WKNavigationDelegate {
+/// Keep platform content above ordinary app presentations without replacing
+/// the Flutter root or raising the window to a system alert level.
+@MainActor
+final class PlatformWebWindow {
+  private(set) var window: UIWindow?
+  private(set) var session: String?
+  private weak var host: UIWindow?
+  var onClosed: ((String) -> Void)?
+
+  func show(_ browser: WebViewController, above host: UIWindow, session: String) -> Bool {
+    guard window == nil, let scene = host.windowScene else { return false }
+    let overlay = UIWindow(windowScene: scene)
+    overlay.windowLevel = UIWindow.Level(rawValue: host.windowLevel.rawValue + 1)
+    self.host = host
+    self.window = overlay
+    self.session = session
+    browser.onClose = { [weak self] in self?.close(session: session) }
+    if browser.modalPresentationStyle == .fullScreen {
+      overlay.rootViewController = browser
+      overlay.makeKeyAndVisible()
+    } else {
+      let container = UIViewController()
+      overlay.rootViewController = container
+      overlay.makeKeyAndVisible()
+      container.present(browser, animated: false)
+      browser.presentationController?.delegate = browser
+    }
+    return true
+  }
+
+  func close(session: String) {
+    guard session == self.session, let overlay = window else { return }
+    let restoreHost = overlay.isKeyWindow
+    self.session = nil
+    window = nil
+    overlay.isHidden = true
+    overlay.rootViewController = nil
+    if restoreHost, let host = host, !host.isHidden { host.makeKey() }
+    self.host = nil
+    onClosed?(session)
+  }
+}
+
+final class WebViewController: UIViewController, WKNavigationDelegate, UIAdaptivePresentationControllerDelegate {
   static func webURL(from value: Any?) -> URL? {
     guard let string = value as? String else { return nil }
     let address = string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -75,6 +130,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
   private let webView: WKWebView
   private let retryButton = UIButton(type: .system)
   private let loading = UIActivityIndicatorView(style: .large)
+  var onClose: (() -> Void)?
 
   init(url: URL, settings: WebViewSettings, script: String = "", onEvent: @escaping ([String: Any], URL?) -> Void = { _, _ in }) {
     self.settings = settings
@@ -161,7 +217,17 @@ final class WebViewController: UIViewController, WKNavigationDelegate {
     loadPage()
   }
 
-  @objc private func closePage() { dismiss(animated: true) }
+  @objc private func closePage() {
+    if presentingViewController != nil {
+      dismiss(animated: true, completion: onClose)
+    } else {
+      onClose?()
+    }
+  }
+
+  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    onClose?()
+  }
 
   @objc private func loadPage() {
     retryButton.isHidden = true

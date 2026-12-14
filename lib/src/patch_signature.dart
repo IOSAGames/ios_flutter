@@ -9,7 +9,7 @@ const platformPublisherKey = 'aMt3rtInmpjhRquiFKqqVYvCAGk9K7uTKbW4p8bYNB8=';
 Future<Uint8List> verifySignedPatch(Uint8List file, String publisherKey) async {
   const signatureLength = 64;
   if (file.length <= signatureLength) {
-    throw const FormatException('缺少 EVC 内容或发布签名');
+    throw const FormatException('Missing EVC payload or publisher signature');
   }
   final boundary = file.length - signatureLength;
   final payload = Uint8List.sublistView(file, 0, boundary);
@@ -21,7 +21,7 @@ Future<Uint8List> verifySignedPatch(Uint8List file, String publisherKey) async {
     ),
   );
   if (!await Ed25519().verify(payload, signature: signature)) {
-    throw const FormatException('EVC 发布签名无效');
+    throw const FormatException('Invalid EVC publisher signature');
   }
   return payload;
 }

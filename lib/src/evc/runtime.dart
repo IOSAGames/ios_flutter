@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -43,16 +44,56 @@ final class PlatformModule {
   final Map<String, String> _configuration;
   final RunnerHost _host;
   Future<void>? _started;
-  Future<void>? _disposed;
+  bool _disposed = false;
+  Completer<void>? _pending;
 
   bool get handlesWebMessages => _host.handlesWebMessages;
 
-  Future<void> initialization() {
-    if (_disposed != null) return Future.error(StateError('Module disposed'));
-    return _started ??= _initialize();
+  Future<void> initialization({
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    if (_disposed) return Future.error(StateError('Module disposed'));
+    return _started ??= _initialize(timeout);
   }
 
-  Future<void> _initialize() async {
+  Future<void> _initialize(Duration timeout) async {
+    final pending = _pending = Completer<void>();
+    final elapsed = Stopwatch();
+    Timer? timer;
+
+    // Count execution before and after ATT against a single time budget.
+    void trackWait(bool waiting) {
+      timer?.cancel();
+      if (waiting) {
+        elapsed.stop();
+        return;
+      }
+      elapsed.start();
+      timer = Timer(timeout - elapsed.elapsed, () {
+        if (!pending.isCompleted) {
+          pending.completeError(
+            TimeoutException('Platform initialization', timeout),
+          );
+        }
+      });
+    }
+
+    _host.onTrackingWait = trackWait;
+    trackWait(false);
+    try {
+      await Future.any<void>([pending.future, _execute()]);
+    } catch (_) {
+      _host.close();
+      rethrow;
+    } finally {
+      timer?.cancel();
+      if (!pending.isCompleted) pending.complete();
+      _host.onTrackingWait = null;
+      _pending = null;
+    }
+  }
+
+  Future<void> _execute() async {
     await _runtime.executeLib(
       moduleLibrary,
       moduleEntrypoint,
@@ -60,13 +101,12 @@ final class PlatformModule {
     );
   }
 
-  Future<void> dispose() => _disposed ??= _dispose();
-
-  Future<void> _dispose() async {
-    try {
-      await _started;
-    } catch (_) {
-      // initialization() already delivered the entrypoint failure.
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    final pending = _pending;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(StateError('Module disposed'));
     }
     _host.close();
   }

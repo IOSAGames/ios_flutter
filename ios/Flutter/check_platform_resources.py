@@ -11,14 +11,16 @@ def main():
 
     # Xcode can flatten individual resource files into the app root. Compare
     # them with the actual module sources so unrelated resources remain valid.
-    source_dir = Path(__file__).resolve().parents[2] / "platform"
+    project = Path(__file__).resolve().parents[2]
+    modules = {"platform_app", "platform_hot"}
     sources = {}
-    for source in source_dir.rglob("*.dart"):
-        sources.setdefault(source.name, []).append(source)
+    for module in modules:
+        for source in (project / module).rglob("*.dart"):
+            sources.setdefault(source.name, []).append(source)
 
     for resource in bundle.rglob("*"):
         if resource.suffix in {".evc", ".qjs"} or (
-            resource.name == "platform" and resource.parent.name in {bundle.name, "flutter_assets"}
+            resource.name in modules | {"platform"} and resource.parent.name in {bundle.name, "flutter_assets"}
         ):
             sys.exit(f"error: Runner contains a platform module resource: {resource}")
         if resource.name in sources and resource.is_file():

@@ -66,13 +66,13 @@
 	<key>PlatformPatchURL</key>
 	<string>http://192.168.0.102:8080/platform.evc</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于连接局域网测试服务器，下载应用启动所需的平台模块。</string>
+	<string>This app connects to a test server on your local network to download the platform module at startup.</string>
 	<key>EnableDebugLog</key>
-	<true/>
+	<false/>
 	<key>PrivacyUrl</key>
 	<string></string>
 	<key>NSUserTrackingUsageDescription</key>
-	<string>允许使用广告标识符来衡量 Facebook 广告带来的应用安装和应用内事件。</string>
+	<string>We use your advertising identifier to measure which app installs and in-app events come from Facebook ads.</string>
 	<key>FacebookAutoLogAppEventsEnabled</key>
 	<false/>
 	<key>FacebookAdvertiserIDCollectionEnabled</key>

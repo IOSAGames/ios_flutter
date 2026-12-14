@@ -8,8 +8,10 @@ import 'package:dart_eval/dart_eval.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:ios_flutter/main.dart' as app;
-import 'package:ios_flutter/src/evc/host_bridge.dart' as bridge;
+import 'package:ios_flutter/services/music_service.dart';
+import 'package:ios_flutter/services/platform_manager.dart' as app;
+import 'package:ios_flutter/src/host_channel.dart' as bridge;
+import 'package:ios_flutter/src/patch_signature.dart';
 
 import 'fixtures/reference_cipher.dart';
 
@@ -50,7 +52,7 @@ String decrypt(String text) => _decryptPayload(text);
 
     const fixture =
         'c_CC4dI_lKaFNNamXU-WdSW0GmLhTpQczwNAwBgoqbsyd1Kqt1p0xEAmfHgtP_P-Q-45KBvsxsARtz3Uh_BMPyK2fK4izUO0x81uJDSo04doA3UpX5ovuH2rKITorFBC';
-    expect(jsonDecode(call('decrypt', fixture))['player_info_1'], '中文');
+    expect(call('decrypt', fixture), AesCbc.decrypt(_key, fixture));
     final standard = base64.encode(
       base64Url.decode(base64Url.normalize(fixture)),
     );
@@ -66,7 +68,7 @@ String decrypt(String text) => _decryptPayload(text);
       'c' * 16,
       'd' * 17,
       'e' * 32,
-      '中文🙂\uFFFD',
+      'Test🙂\uFFFD',
     ]) {
       final encrypted = call('encrypt', text);
       expect(AesCbc.decrypt(_key, encrypted), text);
@@ -92,6 +94,8 @@ String decrypt(String text) => _decryptPayload(text);
     late Map<String, dynamic> config;
     late _Reply Function() reply;
     late Map webPage;
+    Future<int> Function()? authorize;
+    bool failPresentation = false;
     late Map facebook;
     late File cached;
     late List<int> module;
@@ -122,6 +126,8 @@ String decrypt(String text) => _decryptPayload(text);
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
       module = published;
       calls = [];
+      authorize = null;
+      failPresentation = false;
       requests = [];
       final dataDirectory = await Directory.systemTemp.createTemp(
         'platform-data-',
@@ -161,7 +167,7 @@ String decrypt(String text) => _decryptPayload(text);
         'platform_id': '123456789012345',
         'platform_token': 'test-client-token',
         'su': _su,
-        'player_info_1': '测试',
+        'player_info_1': 'Test',
       };
       reply = () {
         final data = AesCbc.encrypt(_key, jsonEncode(jsonEncode(config)));
@@ -172,10 +178,15 @@ String decrypt(String text) => _decryptPayload(text);
         switch (call.method) {
           case 'getRunnerConfiguration':
             return runner;
+          case 'requestTrackingAuthorization':
+            return authorize == null ? 2 : await authorize!();
           case 'initializeFacebook':
             facebook = call.arguments as Map;
           case 'presentWebPage':
             webPage = call.arguments as Map;
+            if (failPresentation) {
+              throw PlatformException(code: 'host_unavailable');
+            }
         }
         return null;
       });
@@ -187,28 +198,182 @@ String decrypt(String text) => _decryptPayload(text);
       debugDefaultTargetPlatformOverride = null;
     });
 
-    Future<void> launch() {
-      final startup = app.PlatformStartup(publisherKey: publisherKey);
+    Future<app.PlatformResult> launch({String? key}) {
+      final startup = app.PlatformManager(publisherKey: key ?? publisherKey);
       addTearDown(startup.dispose);
       return HttpOverrides.runWithHttpOverrides(
-        startup.start,
+        startup.initialize,
         _LoopbackOverrides(server.port),
       );
     }
 
-    Future<Object?> post(String name, Map<String, Object> parameters) {
+    Future<Object?> sendMessage(MethodCall call) {
       final response = Completer<Object?>();
       awaitMessage(ByteData? data) =>
           response.complete(const StandardMethodCodec().decodeEnvelope(data!));
       messenger.handlePlatformMessage(
         bridge.hostChannel.name,
-        const StandardMethodCodec().encodeMethodCall(
-          MethodCall('webMessage', {'name': name, 'parameters': parameters}),
-        ),
+        const StandardMethodCodec().encodeMethodCall(call),
         awaitMessage,
       );
       return response.future;
     }
+
+    Future<Object?> post(String name, Map<String, Object> parameters) =>
+        sendMessage(
+          MethodCall('webMessage', {'name': name, 'parameters': parameters}),
+        );
+
+    test(
+      'Runner loads the empty and renamed hot EVC at the same URL',
+      () async {
+        // CI uses a disposable key. Release verification uses the actual local
+        // artifacts and the public key embedded in Runner, without publishing.
+        const release = bool.fromEnvironment('VERIFY_PLATFORM_ARTIFACTS');
+        final key = release ? platformPublisherKey : publisherKey;
+        final tmp = await Directory.systemTemp.createTemp('evc-rename-');
+        addTearDown(() => tmp.delete(recursive: true));
+        final url = runner['PlatformPatchURL'];
+        for (final target in build.PlatformTarget.values) {
+          final file = File.fromUri(tmp.uri.resolve(target.filename));
+          final raw = release
+              ? await File('build/platform/${target.filename}').readAsBytes()
+              : build.compilePlatform(
+                  build.readPlatformSources(Directory(target.directory)),
+                );
+          if (release) {
+            await File('build/remote_patch/${target.filename}').copy(file.path);
+          } else {
+            await file.writeAsBytes(await build.signPlatform(raw, signer));
+          }
+          final deployed = target == build.PlatformTarget.app
+              ? file
+              : await file.rename(
+                  File.fromUri(tmp.uri.resolve('platform.evc')).path,
+                );
+          final bytes = await deployed.readAsBytes();
+          expect(await verifySignedPatch(bytes, key), raw);
+          module = bytes;
+          calls.clear();
+          expect(runner['PlatformPatchURL'], url);
+          expect(await launch(key: key), app.PlatformResult.success);
+          if (target == build.PlatformTarget.app) {
+            expect(calls, ['getRunnerConfiguration', 'download']);
+            expect(requests, isEmpty);
+            expect(MusicService.instance.pausedByPlatform, isFalse);
+          } else {
+            expect(calls, [
+              'getRunnerConfiguration',
+              'download',
+              'requestTrackingAuthorization',
+              'config',
+              'initializeFacebook',
+              'presentWebPage',
+            ]);
+            expect(webPage['url'], _su);
+            expect(
+              await post('addToCart', {'value': 1}),
+              containsPair('command', 'logEvent'),
+            );
+          }
+        }
+      },
+    );
+
+    test('only closing the current page releases its pause', () async {
+      authorize = () async => 3;
+      expect(await launch(), app.PlatformResult.success);
+      final music = MusicService.instance;
+      music.setPlaybackRequested(true);
+      addTearDown(() => music.setPlaybackRequested(false));
+      expect(music.shouldPlay.value, isFalse);
+      await sendMessage(const MethodCall('platformWebPageClosed', 'other'));
+      expect(music.shouldPlay.value, isFalse);
+      await sendMessage(
+        MethodCall('platformWebPageClosed', webPage['session']),
+      );
+      expect(music.shouldPlay.value, isTrue);
+    });
+
+    test(
+      'the updated EVC runs with the original three host capabilities',
+      () async {
+        final sources = testSources();
+        sources['main.dart'] = sources['main.dart']!.replaceFirst(
+          'Future<void> initialization(',
+          """
+Future<void> initialization(Map host, Map<String, String> configuration) async {
+  await legacyStart({
+    'initializeFacebook': host['initializeFacebook'],
+    'registerPostMessage': host['registerPostMessage'],
+    'presentWebPage': host['presentWebPage'],
+  }, configuration);
+}
+Future<void> legacyStart(""",
+        );
+        module = await build.signPlatform(
+          build.compilePlatform(sources),
+          signer,
+        );
+        expect(await launch(), app.PlatformResult.success);
+        expect(calls, [
+          'getRunnerConfiguration',
+          'download',
+          'config',
+          'initializeFacebook',
+          'presentWebPage',
+        ]);
+        expect(MusicService.instance.pausedByPlatform, isFalse);
+      },
+    );
+
+    test(
+      'waits for ATT before sending any config request, even on denial',
+      () async {
+        final started = Completer<void>();
+        final answer = Completer<int>();
+        authorize = () {
+          started.complete();
+          return answer.future;
+        };
+        final launching = launch();
+        await started.future.timeout(const Duration(seconds: 5));
+        expect(requests, isEmpty);
+        expect(calls, [
+          'getRunnerConfiguration',
+          'download',
+          'requestTrackingAuthorization',
+        ]);
+        answer.complete(2);
+        expect(await launching, app.PlatformResult.success);
+        expect(requests, hasLength(1));
+        expect(MusicService.instance.pausedByPlatform, isTrue);
+        expect(calls.last, 'presentWebPage');
+      },
+    );
+
+    test(
+      'ATT channel errors still allow config and Facebook initialization',
+      () async {
+        authorize = () async => throw PlatformException(code: 'failed');
+        expect(await launch(), app.PlatformResult.success);
+        expect(
+          calls,
+          containsAllInOrder([
+            'requestTrackingAuthorization',
+            'config',
+            'initializeFacebook',
+            'presentWebPage',
+          ]),
+        );
+      },
+    );
+
+    test('presentation errors release the module music pause', () async {
+      failPresentation = true;
+      expect(await launch(), app.PlatformResult.initFailed);
+      expect(MusicService.instance.pausedByPlatform, isFalse);
+    });
 
     test(
       'awaits config, sets Facebook credentials, then presents TestUserID',
@@ -220,6 +385,7 @@ String decrypt(String text) => _decryptPayload(text);
         expect(calls, [
           'getRunnerConfiguration',
           'download',
+          'requestTrackingAuthorization',
           'config',
           'initializeFacebook',
           'presentWebPage',
@@ -298,7 +464,7 @@ String decrypt(String text) => _decryptPayload(text);
       expect(webPage['url'], _su);
       expect(webPage['settings']['options'], {
         'privacyurl': 'local',
-        'player_info_1': '测试',
+        'player_info_1': 'Test',
       });
       expect(
         (await post('AddToCart', {'value': '2.50'}) as Map)['name'],
@@ -319,6 +485,7 @@ String decrypt(String text) => _decryptPayload(text);
         expect(calls, [
           'getRunnerConfiguration',
           'download',
+          'requestTrackingAuthorization',
           'config',
           'presentWebPage',
         ]);
@@ -330,6 +497,7 @@ String decrypt(String text) => _decryptPayload(text);
         expect(calls, [
           'getRunnerConfiguration',
           'download',
+          'requestTrackingAuthorization',
           'config',
           'presentWebPage',
         ]);
@@ -399,6 +567,7 @@ String decrypt(String text) => _decryptPayload(text);
           expect(calls, [
             'getRunnerConfiguration',
             'download',
+            'requestTrackingAuthorization',
             'config',
             'initializeFacebook',
             'presentWebPage',
@@ -424,7 +593,12 @@ String decrypt(String text) => _decryptPayload(text);
         runner['TestUserID'] = 'https://bad host';
         await cached.writeAsString('file:///private/data');
         await launch();
-        expect(calls, ['getRunnerConfiguration', 'download', 'config']);
+        expect(calls, [
+          'getRunnerConfiguration',
+          'download',
+          'requestTrackingAuthorization',
+          'config',
+        ]);
       },
     );
   });

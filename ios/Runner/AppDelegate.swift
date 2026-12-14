@@ -10,6 +10,7 @@ import UIKit
   private var trackingWaiters: [FlutterResult] = []
   private var requestingTracking = false
   private var hostChannel: FlutterMethodChannel?
+  private let platformWindow = PlatformWebWindow()
 
   override func application(
     _ application: UIApplication,
@@ -26,6 +27,9 @@ import UIKit
     guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "ios_flutter/host") else { return }
     let channel = FlutterMethodChannel(name: "ios_flutter/host", binaryMessenger: registrar.messenger())
     hostChannel = channel
+    platformWindow.onClosed = { [weak self] session in
+      self?.hostChannel?.invokeMethod("platformWebPageClosed", arguments: session)
+    }
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
         result(FlutterError(code: "host_unavailable", message: "Host is unavailable.", details: nil))
@@ -45,34 +49,52 @@ import UIKit
     case "getRunnerConfiguration":
       result(runnerConfiguration())
 
-    case "presentWebPage":
+    case "dismissPlatformWebPage":
+      if let session = arguments["session"] as? String { platformWindow.close(session: session) }
+      result(nil)
+
+    case "presentHostWebPage", "presentWebPage":
       guard let url = WebViewController.webURL(from: arguments["url"]) else {
-        result(nil)
+        result(FlutterError(code: "invalid_url", message: "Expected a web URL.", details: nil))
         return
       }
-      guard let settings = WebViewSettings(arguments["settings"]), let script = arguments["script"] as? String else {
-        result(FlutterError(code: "invalid_settings", message: "Invalid WebView settings.", details: nil))
-        return
-      }
-      guard let presenter = presenter, presenter.viewIfLoaded?.window != nil else {
+      guard let presenter = presenter, let host = hostWindow(for: presenter) else {
         result(FlutterError(code: "host_unavailable", message: "No active window.", details: nil))
         return
       }
-      if presenter.presentedViewController is WebViewController {
+      if call.method == "presentHostWebPage" {
+        guard presenter.presentedViewController == nil else {
+          result(FlutterError(code: "host_busy", message: "Another presentation is active.", details: nil))
+          return
+        }
+        let settings = WebViewSettings(hostCloseButton: arguments["showCloseButton"] as? Bool ?? true)
+        // The host browser never receives the platform script or event bridge.
+        let browser = WebViewController(url: url, settings: settings)
+        presenter.present(browser, animated: true) { result(nil) }
+        return
+      }
+      guard let settings = WebViewSettings(arguments["settings"]),
+            let script = arguments["script"] as? String,
+            let session = arguments["session"] as? String, !session.isEmpty else {
+        result(FlutterError(code: "invalid_settings", message: "Invalid WebView settings.", details: nil))
+        return
+      }
+      if platformWindow.session == session {
         result(nil)
         return
       }
-      guard presenter.presentedViewController == nil else {
-        result(FlutterError(code: "host_busy", message: "Another presentation is active.", details: nil))
-        return
-      }
       let browser = WebViewController(url: url, settings: settings, script: script) { [weak self] message, requestedURL in
+        guard self?.platformWindow.session == session else { return }
         self?.hostChannel?.invokeMethod("webMessage", arguments: message) { response in
-          guard let command = response as? [String: Any] else { return }
+          guard self?.platformWindow.session == session, let command = response as? [String: Any] else { return }
           self?.performNativeAction(command, requestedURL: requestedURL)
         }
       }
-      presenter.present(browser, animated: true) { result(nil) }
+      guard platformWindow.show(browser, above: host, session: session) else {
+        result(FlutterError(code: "host_busy", message: "Cannot show platform window.", details: nil))
+        return
+      }
+      result(nil)
 
     case "initializeFacebook":
       guard let appID = arguments["appId"] as? String, !appID.isEmpty,
@@ -93,6 +115,16 @@ import UIKit
     default:
       result(FlutterMethodNotImplemented)
     }
+  }
+
+  // A full-screen host modal can detach the Flutter view from its window.
+  private func hostWindow(for presenter: UIViewController) -> UIWindow? {
+    var current: UIViewController? = presenter
+    while let controller = current {
+      if let window = controller.viewIfLoaded?.window { return window }
+      current = controller.presentedViewController
+    }
+    return nil
   }
 
   private func runnerConfiguration() -> [String: String] {

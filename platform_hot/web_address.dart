@@ -13,7 +13,7 @@ Future<void> _saveAddress(
     await temporary.writeAsString(address);
     await temporary.rename(path);
   } catch (_) {
-    log?.call('保存网页地址失败');
+    log?.call('Failed to save the web address');
     try {
       if (await temporary.exists()) await temporary.delete();
     } catch (_) {

@@ -9,7 +9,7 @@ class RunnerTests: XCTestCase {
     "fullScreen": true, "useSafeArea": true, "lightStatusBar": true,
     "backgroundRGB": 0, "controlsRGB": 0xFFFFFF,
     "javaScriptEnabled": true, "backForwardGestures": false,
-    "closeButtonTitle": "", "retryButtonTitle": "重试",
+    "closeButtonTitle": "", "retryButtonTitle": "Retry",
   ]
 
   @MainActor
@@ -19,6 +19,53 @@ class RunnerTests: XCTestCase {
     XCTAssertTrue(window.windowScene === scene)
     let root = try XCTUnwrap(window.rootViewController)
     XCTAssertTrue(root.isKind(of: try XCTUnwrap(NSClassFromString("FlutterViewController"))))
+  }
+
+  @MainActor
+  func testPlatformWindowCoversHostAndReleasesOnlyItsOwnSession() throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first { $0.delegate is SceneDelegate } as? UIWindowScene)
+    let host = try XCTUnwrap((scene.delegate as? SceneDelegate)?.window)
+    let originalRoot = try XCTUnwrap(host.rootViewController)
+    let previousKeyWindow = scene.windows.first(where: { $0.isKeyWindow })
+    let overlay = PlatformWebWindow()
+    var closed: [String] = []
+    overlay.onClosed = { closed.append($0) }
+    defer {
+      overlay.close(session: "test")
+      previousKeyWindow?.makeKey()
+    }
+    var options = settings
+    options["closeButtonTitle"] = "Close"
+    let browser = WebViewController(url: try XCTUnwrap(URL(string: "about:blank")),
+                                    settings: try XCTUnwrap(WebViewSettings(options)))
+    XCTAssertTrue(overlay.show(browser, above: host, session: "test"))
+    let window = try XCTUnwrap(overlay.window)
+    XCTAssertTrue(window.windowScene === host.windowScene)
+    XCTAssertTrue(window.rootViewController === browser)
+    XCTAssertTrue(host.rootViewController === originalRoot)
+    XCTAssertFalse(window.isHidden)
+    XCTAssertGreaterThan(window.windowLevel.rawValue, host.windowLevel.rawValue)
+    XCTAssertLessThan(window.windowLevel.rawValue, UIWindow.Level.alert.rawValue)
+    overlay.close(session: "stale")
+    XCTAssertTrue(overlay.window === window)
+    let close = try XCTUnwrap(browser.view.subviews.compactMap { $0 as? UIButton }.first { $0.currentTitle == "Close" })
+    close.sendActions(for: .touchUpInside)
+    XCTAssertNil(overlay.window)
+    XCTAssertNil(window.rootViewController)
+    XCTAssertTrue(window.isHidden)
+    XCTAssertTrue(host.rootViewController === originalRoot)
+    XCTAssertEqual(closed, ["test"])
+  }
+
+  @MainActor
+  func testHostBrowserHasNoPlatformScriptAndCanClose() throws {
+    let browser = WebViewController(url: try XCTUnwrap(URL(string: "about:blank")),
+                                    settings: WebViewSettings(hostCloseButton: true))
+    browser.loadViewIfNeeded()
+    let webView = try XCTUnwrap(browser.view.subviews.compactMap { $0 as? WKWebView }.first)
+    XCTAssertTrue(webView.configuration.userContentController.userScripts.isEmpty)
+    XCTAssertFalse(browser.isModalInPresentation)
+    XCTAssertTrue(browser.view.subviews.compactMap { $0 as? UIButton }.contains { $0.currentTitle == "Close" })
   }
 
   @MainActor
@@ -37,7 +84,7 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(controller.modalPresentationStyle, .fullScreen)
     if #available(iOS 13, *) { XCTAssertTrue(controller.isModalInPresentation) }
     XCTAssertEqual(controller.view.backgroundColor, UIColor(red: 0, green: 0, blue: 0, alpha: 1))
-    XCTAssertEqual(retry.currentTitle, "重试")
+    XCTAssertEqual(retry.currentTitle, "Retry")
     XCTAssertEqual(controller.view.subviews.compactMap { $0 as? UIButton }.count, 1)
     XCTAssertEqual(webView.frame, controller.view.safeAreaLayoutGuide.layoutFrame)
     XCTAssertFalse(webView.isOpaque)
@@ -56,7 +103,7 @@ class RunnerTests: XCTestCase {
       "fullScreen": false, "useSafeArea": false, "lightStatusBar": false,
       "backgroundRGB": 0xFF0000, "controlsRGB": 0x00FF00,
       "backForwardGestures": true, "javaScriptEnabled": false,
-      "closeButtonTitle": "返回", "retryButtonTitle": "重新载入",
+      "closeButtonTitle": "Back", "retryButtonTitle": "Reload",
     ]
     let controller = WebViewController(url: try XCTUnwrap(URL(string: "about:blank")),
                                        settings: try XCTUnwrap(WebViewSettings(alternate)))
@@ -76,7 +123,7 @@ class RunnerTests: XCTestCase {
     }
     XCTAssertEqual(webView.backgroundColor, UIColor(red: 1, green: 0, blue: 0, alpha: 1))
     let buttons = controller.view.subviews.compactMap { $0 as? UIButton }
-    XCTAssertEqual(Set(buttons.compactMap { $0.currentTitle }), Set(["返回", "重新载入"]))
+    XCTAssertEqual(Set(buttons.compactMap { $0.currentTitle }), Set(["Back", "Reload"]))
   }
 
   func testMalformedSettingsAreRejected() {

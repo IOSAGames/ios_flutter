@@ -5,7 +5,7 @@ import 'package:propertylistserialization/propertylistserialization.dart';
 import 'package:xml/xml.dart';
 
 const _fractionalDate = FormatException(
-  '此二进制 Info.plist 含有亚秒精度日期，同步会丢失精度。请先使用支持该精度的 plist 编辑器更新该文件。',
+  'Syncing this binary Info.plist would lose fractional seconds in date values. Update the file with a plist editor that preserves subsecond precision.',
 );
 
 /// Updates Runner's config while retaining the plist format and unrelated keys.
@@ -69,7 +69,9 @@ Uint8List updateIosPlist(
   } catch (error) {
     if (identical(error, _fractionalDate)) rethrow;
     // A third-party parse error can contain raw XML, including client tokens.
-    throw const FormatException('无法更新 Info.plist，请检查属性列表及应用名称、URL scheme 字段。');
+    throw const FormatException(
+      'Could not update Info.plist. Check the property list, app name and URL schemes.',
+    );
   }
 }
 

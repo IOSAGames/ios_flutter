@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,7 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:ios_flutter/main.dart' as app;
+import 'package:ios_flutter/services/platform_manager.dart' as app;
 import 'package:ios_flutter/src/evc/runtime.dart';
 
 import '../tool/build_platform.dart' as build;
@@ -31,12 +32,20 @@ class _LocalTlsOverrides extends HttpOverrides {
 }
 
 class _UnavailableNetwork extends HttpOverrides {
-  @override
-  HttpClient createHttpClient(SecurityContext? context) {
-    throw const SocketException(
+  _UnavailableNetwork([
+    this.failure = const SocketException(
       'Connection failed',
       osError: OSError('No route to host', 65),
-    );
+    ),
+  ]);
+
+  final Exception failure;
+  int attempts = 0;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) {
+    attempts++;
+    throw failure;
   }
 }
 
@@ -87,12 +96,15 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  Future<void> start([HttpOverrides? overrides]) =>
+  Future<app.PlatformResult> start([HttpOverrides? overrides]) =>
       HttpOverrides.runWithHttpOverrides(() async {
-        final startup = app.PlatformStartup(publisherKey: publisherKey);
+        final startup = app.PlatformManager(publisherKey: publisherKey);
         addTearDown(startup.dispose);
-        await Future.wait([startup.start(), startup.start()]);
-        await startup.start();
+        final result = startup.initialize();
+        expect(identical(startup.initialize(), result), isTrue);
+        await result;
+        expect(identical(startup.initialize(), result), isTrue);
+        return result;
       }, overrides ?? _LoopbackOverrides(server.port));
 
   test(
@@ -116,7 +128,7 @@ void main() {
       expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
       expect(messages, hasLength(3));
       for (var i = 0; i < messages.length; i++) {
-        expect(messages[i], contains('下载失败（${i + 1}/3）'));
+        expect(messages[i], contains('download failed (${i + 1}/3)'));
         expect(messages[i], contains('http://127.0.0.1:8080'));
         expect(messages[i], contains('No route to host'));
         expect(messages[i], contains('65'));
@@ -124,6 +136,33 @@ void main() {
       }
     },
   );
+
+  for (final failure in [
+    const SocketException(
+      'Local network unavailable',
+      osError: OSError('No route', 65),
+    ),
+    TimeoutException('Patch download timed out'),
+  ]) {
+    test('three ${failure.runtimeType}s are final', () async {
+      final network = _UnavailableNetwork(failure);
+      expect(await start(network), app.PlatformResult.downloadFailed);
+      expect(network.attempts, 3);
+      expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
+    });
+  }
+
+  test('a patch signed with the wrong key is rejected immediately', () async {
+    final patch = await build.signPlatform(probe, await Ed25519().newKeyPair());
+    server.listen((req) async {
+      requests++;
+      req.response.add(patch);
+      await req.response.close();
+    });
+    expect(await start(), app.PlatformResult.loadFailed);
+    expect(requests, 1);
+    expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
+  });
 
   test('independently built modules link without executing and each keep their own host configuration', () async {
     final root = await Directory.systemTemp.createTemp('platform-module-');
@@ -160,23 +199,20 @@ Future<void> presentPage(Map host, Map configuration) async { $present }
     ]);
   });
 
-  test(
-    'missing module entry retries loading without starting business code',
-    () async {
-      final patch = await build.signPlatform(
-        build.compilePlatform({'main.dart': 'void other() {}'}),
-        signer,
-      );
-      server.listen((req) async {
-        requests++;
-        req.response.add(patch);
-        await req.response.close();
-      });
-      await start();
-      expect(requests, 3);
-      expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
-    },
-  );
+  test('missing module entry ends loading without retry', () async {
+    final patch = await build.signPlatform(
+      build.compilePlatform({'main.dart': 'void other() {}'}),
+      signer,
+    );
+    server.listen((req) async {
+      requests++;
+      req.response.add(patch);
+      await req.response.close();
+    });
+    expect(await start(), app.PlatformResult.loadFailed);
+    expect(requests, 1);
+    expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
+  });
 
   test(
     'an entry that fails synchronously after a host call runs only once',
@@ -197,11 +233,12 @@ void initialization(Map host, Map configuration) {
         req.response.add(patch);
         await req.response.close();
       });
-      await start();
+      expect(await start(), app.PlatformResult.initFailed);
       expect(requests, 1);
       expect(calls.map((c) => c.method), [
         'getRunnerConfiguration',
         'presentWebPage',
+        'dismissPlatformWebPage',
       ]);
     },
   );
@@ -226,11 +263,12 @@ Future<void> initialization(Map host, Map configuration) async {
         req.response.add(patch);
         await req.response.close();
       });
-      await start();
+      expect(await start(), app.PlatformResult.initFailed);
       expect(requests, 1);
       expect(calls.map((call) => call.method), [
         'getRunnerConfiguration',
         'presentWebPage',
+        'dismissPlatformWebPage',
       ]);
     },
   );
@@ -302,10 +340,10 @@ Future<void> initialization(Map host, Map configuration) async {
     server.listen((req) async {
       requests++;
       expect(req.uri.path, '/module.evc');
-      if (requests == 1) {
+      if (requests < 3) {
         req.response.statusCode = 503;
       } else {
-        req.response.add(requests == 2 ? [1, 2, 3] : patch);
+        req.response.add(patch);
       }
       await req.response.close();
     });
@@ -318,18 +356,18 @@ Future<void> initialization(Map host, Map configuration) async {
     expect(calls.last.arguments['url'], 'https://test.example/');
   });
 
-  test('three failures leave the host idle', () async {
+  test('three HTTP failures return downloadFailed', () async {
     server.listen((req) async {
       requests++;
       req.response.statusCode = 404;
       await req.response.close();
     });
-    await start();
+    expect(await start(), app.PlatformResult.downloadFailed);
     expect(requests, 3);
     expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
   });
 
-  test('legacy EVC bytes are retried then cancelled', () async {
+  test('legacy EVC bytes fail without a second download', () async {
     // Prefix of the previous EVC format.
     final malformed = await build.signPlatform([
       69,
@@ -350,8 +388,8 @@ Future<void> initialization(Map host, Map configuration) async {
       req.response.add(malformed);
       await req.response.close();
     });
-    await start();
-    expect(requests, 3);
+    expect(await start(), app.PlatformResult.loadFailed);
+    expect(requests, 1);
     expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
   });
 
@@ -362,32 +400,42 @@ Future<void> initialization(Map host, Map configuration) async {
       req.response.add(raw);
       await req.response.close();
     });
-    await start();
-    expect(requests, 3);
+    expect(await start(), app.PlatformResult.loadFailed);
+    expect(requests, 1);
     expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
   });
 
-  test('LAN HTTP rejects tampered payloads and other signers before accepting a signed update', () async {
-    patchUrl = 'http://192.168.0.102:8080/platform.evc';
-    final module = probe;
-    final patch = await build.signPlatform(module, signer);
-    final changed = [...patch];
-    changed[0] ^= 1;
-    final other = await build.signPlatform(
-      module,
-      await Ed25519().newKeyPair(),
-    );
-    final attempts = [changed, other, patch];
-    server.listen((req) async {
-      requests++;
-      req.response.add(attempts[requests - 1]);
-      await req.response.close();
-    });
-    await start();
-    expect(requests, 3);
-    expect(calls.map((c) => c.method), [
-      'getRunnerConfiguration',
-      'presentWebPage',
-    ]);
-  });
+  test(
+    'LAN HTTP rejects tampered payloads and other signers on separate launches',
+    () async {
+      patchUrl = 'http://192.168.0.102:8080/platform.evc';
+      final module = probe;
+      final patch = await build.signPlatform(module, signer);
+      final changed = [...patch];
+      changed[0] ^= 1;
+      final other = await build.signPlatform(
+        module,
+        await Ed25519().newKeyPair(),
+      );
+      final attempts = [changed, other, patch];
+      server.listen((req) async {
+        requests++;
+        req.response.add(attempts[requests - 1]);
+        await req.response.close();
+      });
+      for (final outcome in [
+        app.PlatformResult.loadFailed,
+        app.PlatformResult.loadFailed,
+        app.PlatformResult.success,
+      ]) {
+        calls.clear();
+        expect(await start(), outcome);
+        expect(calls.map((c) => c.method), [
+          'getRunnerConfiguration',
+          if (outcome == app.PlatformResult.success) 'presentWebPage',
+        ]);
+      }
+      expect(requests, 3);
+    },
+  );
 }

@@ -4,108 +4,126 @@ import 'dart:io';
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 
-import 'build_platform.dart'
-    show
-        buildPlatformArtifacts,
-        rawPlatformPath,
-        readPlatformSources,
-        signedPlatformPath;
 import 'ios_plist.dart';
 import 'platform_files.dart';
 
 Future<void> main(List<String> arguments) async {
-  if (arguments.isNotEmpty &&
-      !(arguments.length == 1 && arguments.single == '--remote')) {
-    stderr.writeln('Usage: dart run tool/sync_ios_config.dart [--remote]');
+  if (arguments.isNotEmpty) {
+    stderr.writeln('Usage: dart run tool/sync_ios_config.dart');
     exitCode = 64;
     return;
   }
   try {
-    await syncIosConfig(
-      Directory.fromUri(Platform.script.resolve('../')),
-      sign: arguments.contains('--remote'),
-    );
+    await syncIosConfig(File.fromUri(Platform.script).parent.parent);
   } catch (error) {
-    stderr.writeln('同步失败：$error');
+    stderr.writeln('Configuration sync failed ($error)');
     exitCode = 1;
   }
 }
 
-Future<void> syncIosConfig(
-  Directory root, {
-  bool sign = false,
-}) => withPlatformBuildLock(root, () async {
+Future<void> syncIosConfig(Directory root) =>
+    withPlatformBuildLock(root, () async {
+      final changes = prepareIosConfig(root, readIosConfig(root));
+      writePlatformFiles(changes.files);
+      stdout.writeln(
+        'Updated ios/Runner/Info.plist and platform_hot/main.dart. Skipped EVC compilation.',
+      );
+    });
+
+typedef IosConfig = ({
+  String appId,
+  String token,
+  String displayName,
+  String? address,
+  String? channel,
+  Uri? patchUri,
+});
+
+IosConfig readIosConfig(Directory root) {
   final base = root.absolute.uri;
   final configFile = File.fromUri(base.resolve('tool/config.json'));
   final Object? config;
   try {
     config = jsonDecode(configFile.readAsStringSync());
   } on FormatException catch (error) {
-    throw FormatException('tool/config.json 格式无效', null, error.offset);
+    throw FormatException(
+      'Invalid JSON in tool/config.json',
+      null,
+      error.offset,
+    );
   }
   if (config is! Map<String, dynamic>) {
-    throw const FormatException('tool/config.json 需要是 JSON 对象');
+    throw const FormatException('tool/config.json must contain a JSON object');
   }
   final fields = config;
   String field(String name, {bool optional = false}) {
     final value = fields.containsKey(name)
         ? fields[name]
         : (optional ? '' : null);
-    if (value is! String) throw FormatException('$name 需要是字符串');
+    if (value is! String) throw FormatException('$name must be a string');
     return value.trim();
   }
 
   final appId = field('FACEBOOK_APP_ID', optional: true);
   if (appId.isNotEmpty && !RegExp(r'^[0-9]+$').hasMatch(appId)) {
-    throw const FormatException('FACEBOOK_APP_ID 需要是数字 ID');
+    throw const FormatException('FACEBOOK_APP_ID must contain only digits');
   }
   final address = fields.containsKey('AppAddress') ? field('AppAddress') : null;
   if (address != null) {
     final uri = _httpUri(address, 'AppAddress');
     if (uri.hasQuery || uri.hasFragment || uri.userInfo.isNotEmpty) {
-      throw const FormatException('AppAddress 需要是 API 根地址，只能包含主机、端口和路径');
+      throw const FormatException(
+        'AppAddress must be an API base URL with only a scheme, host, optional port and path',
+      );
     }
   }
   final channel = fields.containsKey('AppChannel') ? field('AppChannel') : null;
-  if (channel == '') throw const FormatException('AppChannel 不能为空');
+  if (channel == '') throw const FormatException('AppChannel cannot be empty');
   final patchUrl = field('PLATFORM_PATCH_URL');
   final patchUri = patchUrl.isEmpty
       ? null
       : _httpUri(patchUrl, 'PLATFORM_PATCH_URL');
 
+  return (
+    appId: appId,
+    token: field('FACEBOOK_CLIENT_TOKEN', optional: true),
+    displayName: field('FACEBOOK_DISPLAY_NAME', optional: true),
+    address: address?.replaceFirst(RegExp(r'/+$'), ''),
+    channel: channel,
+    patchUri: patchUri,
+  );
+}
+
+/// Stage source and plist together. A full build compiles the staged source
+/// before committing anything, so compilation/signing failures leave both alone.
+({String hotSource, Map<File, List<int>> files}) prepareIosConfig(
+  Directory root,
+  IosConfig config,
+) {
+  final base = root.absolute.uri;
   final plistFile = File.fromUri(base.resolve('ios/Runner/Info.plist'));
   final plist = updateIosPlist(
     plistFile.readAsBytesSync(),
-    appId: appId,
-    token: field('FACEBOOK_CLIENT_TOKEN', optional: true),
-    patchUrl: patchUrl,
-    displayName: field('FACEBOOK_DISPLAY_NAME', optional: true),
+    appId: config.appId,
+    token: config.token,
+    patchUrl: config.patchUri?.toString() ?? '',
+    displayName: config.displayName,
   );
-  final entry = File.fromUri(base.resolve('platform/main.dart'));
+  final entry = File.fromUri(base.resolve('platform_hot/main.dart'));
   final previous = entry.readAsStringSync();
   final source = updatePlatformSource(
     previous,
-    appAddress: address?.replaceFirst(RegExp(r'/+$'), ''),
-    appChannel: channel,
+    appAddress: config.address,
+    appChannel: config.channel,
   );
-  final sources = readPlatformSources(entry.parent);
-  sources['main.dart'] = source.replaceAll('\r\n', '\n');
-  final (:raw, :signed) = await buildPlatformArtifacts(
-    sources,
-    sign: sign || patchUri?.scheme == 'http',
+  return (
+    hotSource: source,
+    files: {
+      plistFile: plist,
+      if (source != previous) entry: utf8.encode(source),
+    },
   );
-  final rawFile = File.fromUri(base.resolve(rawPlatformPath));
-  final signedFile = File.fromUri(base.resolve(signedPlatformPath));
-  writePlatformFiles({
-    plistFile: plist,
-    if (source != previous) entry: utf8.encode(source),
-    rawFile: raw,
-    if (signed != null) signedFile: signed,
-  });
-  stdout.writeln('已同步 ios/Runner/Info.plist 和 platform/main.dart');
-  stdout.writeln('原始 EVC：${rawFile.path}');
-  if (signed != null) stdout.writeln('签名 EVC：${signedFile.path}');
-});
+}
 
 Uri _httpUri(String value, String field) {
   try {
@@ -120,7 +138,7 @@ Uri _httpUri(String value, String field) {
   } on FormatException {
     // Report the field name without exposing credentials or query parameters.
   }
-  throw FormatException('$field 需要是有效的 HTTP 或 HTTPS 地址');
+  throw FormatException('$field must be a valid HTTP or HTTPS URL');
 }
 
 /// Edits only the two top-level string initializers, preserving surrounding source.
@@ -144,7 +162,9 @@ String updatePlatformSource(
       if (value == null) continue;
       final literal = variable.initializer;
       if (!declaration.variables.isConst || literal is! StringLiteral) {
-        throw FormatException('platform/main.dart 中的 $name 需要是顶层字符串常量');
+        throw FormatException(
+          '$name must be a top-level string constant in platform_hot/main.dart',
+        );
       }
       if (literal.stringValue != value) {
         edits.add((literal: literal, value: value));
@@ -152,7 +172,9 @@ String updatePlatformSource(
     }
   }
   if (values.isNotEmpty) {
-    throw FormatException('platform/main.dart 缺少 ${values.keys.join(', ')}');
+    throw FormatException(
+      'Missing ${values.keys.join(', ')} in platform_hot/main.dart',
+    );
   }
   for (final edit in edits.reversed) {
     final quoted = jsonEncode(edit.value).replaceAll(r'$', r'\$');

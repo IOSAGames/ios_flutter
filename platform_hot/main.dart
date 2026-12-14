@@ -12,6 +12,10 @@ const _appChannel = '146';
 final _userConfig = <String, String>{};
 
 Future<void> initialization(Map host, Map<String, String> configuration) async {
+  // Older Runners have already requested ATT before loading the module.
+  if (host.containsKey('requestTrackingAuthorization')) {
+    await host['requestTrackingAuthorization']();
+  }
   final log = configuration['EnableDebugLog'] == 'true' ? _debugLog : null;
 
   final config = await _requestConfig(configuration, log);
@@ -24,14 +28,19 @@ Future<void> initialization(Map host, Map<String, String> configuration) async {
     token = (configuration['FacebookClientToken'] ?? '').trim();
     source = 'Info.plist';
   }
+  log?.call('Facebook app ID $id');
   if (_validCredentials(id, token)) {
-    log?.call('Facebook SDK 开始初始化，凭据来源为 $source');
+    log?.call('Initializing the Facebook SDK with credentials from $source');
     final error = await host['initializeFacebook'](id, token);
     log?.call(
-      error == '' ? 'Facebook SDK 原生初始化调用已完成' : 'Facebook SDK 初始化失败（$error）',
+      error == ''
+          ? 'Native Facebook SDK initialization call completed'
+          : 'Facebook SDK initialization failed ($error)',
     );
   } else {
-    log?.call('Facebook SDK 跳过初始化，config 和 Info.plist 均缺少有效凭据');
+    log?.call(
+      'Skipping Facebook SDK initialization. No valid credentials in config or Info.plist.',
+    );
   }
 
   var url = _webAddress(configuration['TestUserID'] ?? '');
@@ -49,6 +58,9 @@ Future<void> initialization(Map host, Map<String, String> configuration) async {
   }
   if (url.isEmpty) return;
   host['registerPostMessage'](_handlePostMessage);
+  if (host.containsKey('pauseHostMusic')) {
+    await host['pauseHostMusic']();
+  }
   await host['presentWebPage'](url, _webViewSettings, _postMessageScript);
 }
 
@@ -98,7 +110,7 @@ Future<Map<String, String>> _requestConfig(
   void Function(String)? log,
 ) async {
   const url = '$_appAddress/platform/config';
-  var stage = '准备请求';
+  var stage = 'preparing the request';
   try {
     final params = jsonEncode({
       'channel': _appChannel,
@@ -107,15 +119,17 @@ Future<Map<String, String>> _requestConfig(
       'timezone': _timezone(device),
     });
     final body = jsonEncode({'payload': 'v2:${_encryptPayload(params)}'});
-    log?.call('POST $url 请求参数 $params');
-    log?.call('config 请求体 $body');
-    stage = '发送 POST';
+    log?.call('POST $url parameters $params');
+    log?.call('Config request body $body');
+    stage = 'sending the POST request';
     final uri = Uri.parse(url);
     if ((uri.scheme != 'http' && uri.scheme != 'https') ||
         uri.host.isEmpty ||
         uri.userInfo.isNotEmpty ||
         uri.hasFragment) {
-      log?.call('config 传输失败（无可用响应体） Expected an HTTP or HTTPS URL');
+      log?.call(
+        'Config request failed before receiving a response. Expected an HTTP or HTTPS URL.',
+      );
       return {};
     }
     final client = HttpClient();
@@ -131,21 +145,21 @@ Future<Map<String, String>> _requestConfig(
     }
     final status = response['status'] as int;
     final text = response['body'] as String;
-    stage = '处理响应（HTTP $status）';
-    log?.call('config HTTP $status 返回体 ${_bodyForLog(text)}');
+    stage = 'processing the response (HTTP $status)';
+    log?.call('Config HTTP $status response body ${_bodyForLog(text)}');
     if (status < 200 || status >= 300) return {};
     final envelope = _stringFields(text);
     final data = envelope['data'] ?? '';
     if (!data.startsWith('v2:')) return {};
     final plain = _decryptPayload(data.substring(3));
-    log?.call('config 解密返回体 ${_bodyForLog(plain)}');
+    log?.call('Decrypted config response body ${_bodyForLog(plain)}');
     return _stringFields(plain);
   } catch (error) {
     final message = error.toString().split('\n').first;
     final safe = _embeddedCredential.hasMatch(message)
         ? '[REDACTED]'
         : message.substring(0, min(400, message.length));
-    log?.call('config $stage 失败：$safe');
+    log?.call('Config request failed while $stage ($safe)');
     return {};
   }
 }
@@ -218,7 +232,7 @@ dynamic _redact(dynamic value) {
 }
 
 String _bodyForLog(String text) {
-  if (text.isEmpty) return '（空）';
+  if (text.isEmpty) return '(empty)';
   final value = _redact(_parseConfigJson(text));
   return value is String ? value : jsonEncode(value);
 }

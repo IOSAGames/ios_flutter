@@ -11,7 +11,7 @@ def prepare_vm_service(plist):
     publish = ("release" not in mode and ("debug" in mode or "profile" in mode)
                and os.environ.get("DISABLE_PORT_PUBLICATION") != "YES")
     service = "_dartVmService._tcp"
-    description = "允许电脑上的 Flutter 开发工具通过局域网连接此应用以进行调试。"
+    description = "Allow Flutter development tools on your computer to connect to this app over the local network for debugging."
     services = plist.get("NSBonjourServices", [])
 
     # Flutter inserts its service at index zero, including on incremental builds.

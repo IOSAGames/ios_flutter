@@ -125,16 +125,21 @@ void main() {
       expect(
         logs,
         containsAllInOrder([
-          contains('config 请求体'),
-          contains('config 发送 POST 失败'),
-          contains('凭据来源为 Info.plist'),
+          contains('Config request body'),
+          contains('Config request failed while sending the POST request'),
+          contains('credentials from Info.plist'),
         ]),
       );
       expect(calls.map((call) => call.method), [
+        'requestTrackingAuthorization',
         'initializeFacebook',
         'presentWebPage',
+        'dismissPlatformWebPage',
       ]);
-      expect(calls.last.arguments['url'], 'https://web.example/test.html');
+      expect(
+        calls.firstWhere((c) => c.method == 'presentWebPage').arguments['url'],
+        'https://web.example/test.html',
+      );
       expect(logs.join(), isNot(contains('local-test-token')));
     },
   );
@@ -144,7 +149,7 @@ void main() {
     () async {
       final config = jsonEncode({
         'platform_token': 'secret-value',
-        'player_info_1': '测试',
+        'player_info_1': 'Test',
       });
       final encrypted = AesCbc.encrypt(
         'ios-platform-api-v2',
@@ -159,13 +164,18 @@ void main() {
         payload.substring(3),
       );
       expect(jsonDecode(params)['timezone'], 'UTC+05:30');
-      expect(logs, contains('[platform] POST ${request.url} 请求参数 $params'));
-      expect(logs, contains('[platform] config 请求体 ${request.body}'));
-      expect(logs, contains('[platform] config HTTP 200 返回体 $body'));
-      final decoded = logs.singleWhere((line) => line.contains('config 解密返回体'));
+      expect(
+        logs,
+        contains('[platform] POST ${request.url} parameters $params'),
+      );
+      expect(logs, contains('[platform] Config request body ${request.body}'));
+      expect(logs, contains('[platform] Config HTTP 200 response body $body'));
+      final decoded = logs.singleWhere(
+        (line) => line.contains('Decrypted config response body'),
+      );
       expect(decoded, contains('"platform_token":"[REDACTED]"'));
-      expect(decoded, contains('"player_info_1":"测试"'));
-      expect(logs.last, contains('Facebook SDK 跳过初始化'));
+      expect(decoded, contains('"player_info_1":"Test"'));
+      expect(logs.last, contains('Skipping Facebook SDK initialization'));
       expect(logs.join(), isNot(contains('secret-value')));
     },
   );
@@ -177,64 +187,63 @@ void main() {
       expect(requests.single.url.path, '/platform/config');
       expect(
         logs,
-        contains('[platform] config HTTP 503 返回体 Service unavailable'),
+        contains(
+          '[platform] Config HTTP 503 response body Service unavailable',
+        ),
       );
       await launch('', bytecode: compile('ftp://127.0.0.1:${server.port}'));
       expect(requests, hasLength(1));
       expect(
         logs,
         contains(
-          '[platform] config 传输失败（无可用响应体） Expected an HTTP or HTTPS URL',
+          '[platform] Config request failed before receiving a response. Expected an HTTP or HTTPS URL.',
         ),
       );
     },
   );
 
-  test(
-    'reports Facebook credential source and the native call outcome',
-    () async {
-      final encrypted = AesCbc.encrypt(
-        'ios-platform-api-v2',
-        jsonEncode({
-          'platform_id': '111111111111',
-          'platform_token': 'remote-secret-token',
-        }),
-      );
-      await launch(jsonEncode({'data': 'v2:$encrypted'}));
-      expect(
-        logs,
-        containsAllInOrder([
-          '[platform] Facebook SDK 开始初始化，凭据来源为 config',
-          '[platform] Facebook SDK 原生初始化调用已完成',
-        ]),
-      );
-      expect(logs.join(), isNot(contains('remote-secret-token')));
+  test('reports Facebook credential source and the native call outcome', () async {
+    final encrypted = AesCbc.encrypt(
+      'ios-platform-api-v2',
+      jsonEncode({
+        'platform_id': '111111111111',
+        'platform_token': 'remote-secret-token',
+      }),
+    );
+    await launch(jsonEncode({'data': 'v2:$encrypted'}));
+    expect(
+      logs,
+      containsAllInOrder([
+        '[platform] Initializing the Facebook SDK with credentials from config',
+        '[platform] Native Facebook SDK initialization call completed',
+      ]),
+    );
+    expect(logs.join(), isNot(contains('remote-secret-token')));
 
-      logs.clear();
-      const local = {
-        'FacebookAppID': '222222222222',
-        'FacebookClientToken': 'local-secret-token',
-      };
-      await launch('', statusCode: 503, runner: local);
-      expect(
-        logs,
-        containsAllInOrder([
-          '[platform] Facebook SDK 开始初始化，凭据来源为 Info.plist',
-          '[platform] Facebook SDK 初始化失败（native_error）',
-        ]),
-      );
-      expect(logs.join(), isNot(contains('local-secret-token')));
-      expect(logs.join(), isNot(contains('调用已完成')));
+    logs.clear();
+    const local = {
+      'FacebookAppID': '222222222222',
+      'FacebookClientToken': 'local-secret-token',
+    };
+    await launch('', statusCode: 503, runner: local);
+    expect(
+      logs,
+      containsAllInOrder([
+        '[platform] Initializing the Facebook SDK with credentials from Info.plist',
+        '[platform] Facebook SDK initialization failed (native_error)',
+      ]),
+    );
+    expect(logs.join(), isNot(contains('local-secret-token')));
+    expect(logs.join(), isNot(contains('call completed')));
 
-      logs.clear();
-      await launch('', statusCode: 503, runner: local, enableLog: false);
-      final ids = calls
-          .where((call) => call.method == 'initializeFacebook')
-          .map((call) => call.arguments['appId']);
-      expect(ids, ['111111111111', '222222222222', '222222222222']);
-      expect(logs, isEmpty);
-    },
-  );
+    logs.clear();
+    await launch('', statusCode: 503, runner: local, enableLog: false);
+    final ids = calls
+        .where((call) => call.method == 'initializeFacebook')
+        .map((call) => call.arguments['appId']);
+    expect(ids, ['111111111111', '222222222222', '222222222222']);
+    expect(logs, isEmpty);
+  });
 
   test(
     'logging disabled sends the request without printing API data',

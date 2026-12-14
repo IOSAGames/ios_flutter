@@ -7,13 +7,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ios_flutter/src/evc/contract.dart';
 import 'package:propertylistserialization/propertylistserialization.dart';
 
+import '../tool/build_platform.dart' show buildPlatforms;
 import '../tool/sync_ios_config.dart';
 
 void main() {
   late Directory root;
-  late File config, source, plist, bytecode, signed;
+  late File config,
+      source,
+      appSource,
+      plist,
+      bytecode,
+      signed,
+      appBytecode,
+      appSigned;
   const address = r"https://settings.example/a'b/$v2";
-  const channel = r'''商店'"\${channel}''';
+  const channel = r'''Store🌍'"\${channel}''';
   const patch = 'https://patches.example/platform.evc';
   const settings = {
     'AppAddress': address,
@@ -74,17 +82,80 @@ void main() {
     }
 
     config = file('tool/config.json')..writeAsStringSync(jsonEncode(settings));
-    source = file('platform/main.dart')
+    appSource = file('platform_app/main.dart')
+      ..writeAsStringSync(
+        'Future<void> initialization(Map host, Map<String, String> configuration) async {}',
+      );
+    source = file('platform_hot/main.dart')
       ..writeAsStringSync("""
 const _appAddress = 'https://old.example/api';
 const _appChannel = 'old-channel';
 String configuredAddress() => _appAddress;
 String configuredChannel() => _appChannel;
-void initialization() {}
+Future<void> initialization(Map host, Map<String, String> configuration) async {}
 """);
     plist = file('ios/Runner/Info.plist');
-    bytecode = file('build/platform/platform.evc');
-    signed = file('build/remote_patch/platform.evc');
+    appBytecode = file('build/platform/platform.evc');
+    appSigned = file('build/remote_patch/platform.evc');
+    bytecode = file('build/platform/platform_hot.evc');
+    signed = file('build/remote_patch/platform_hot.evc');
+  });
+
+  test(
+    'config-only sync updates hot code and plist, leaving every EVC alone',
+    () async {
+      final originalApp = appSource.readAsBytesSync();
+      plist.writeAsStringSync(
+        PropertyListSerialization.stringWithPropertyList(previous),
+      );
+      // Even an HTTP URL must not require a signing key during sync.
+      config.writeAsStringSync(
+        jsonEncode({
+          ...settings,
+          'PLATFORM_PATCH_URL': 'http://example.test/platform.evc',
+        }),
+      );
+      final originalConfig = config.readAsBytesSync();
+      bytecode.writeAsBytesSync([1, 2, 3]);
+      appSigned.writeAsBytesSync([4, 5, 6]);
+      await syncIosConfig(root);
+      expect(
+        source.readAsStringSync(),
+        contains(
+          updatePlatformSource(
+            "const _appAddress = 'old';",
+            appAddress: address,
+          ),
+        ),
+      );
+      expect(source.readAsStringSync(), isNot(contains('old-channel')));
+      expect(appSource.readAsBytesSync(), originalApp);
+      expect(
+        readPlist()['PlatformPatchURL'],
+        'http://example.test/platform.evc',
+      );
+      expect(readPlist()['FacebookAppID'], '2222');
+      expect(bytecode.readAsBytesSync(), [1, 2, 3]);
+      expect(appSigned.readAsBytesSync(), [4, 5, 6]);
+      expect(appBytecode.existsSync(), isFalse);
+      expect(signed.existsSync(), isFalse);
+      expect(config.readAsBytesSync(), originalConfig);
+    },
+  );
+
+  test('hot-only build compiles current hot sources without touching config or app', () async {
+    final originalSource = source.readAsBytesSync();
+    final originalConfig = config.readAsBytesSync();
+    appBytecode.writeAsBytesSync([10, 20, 30]);
+    appSigned.writeAsBytesSync([40, 50]);
+    appSource.writeAsStringSync('this is invalid');
+    await buildPlatforms(root, hotOnly: true);
+    assertBytecodeConfig('https://old.example/api', 'old-channel');
+    expect(source.readAsBytesSync(), originalSource);
+    expect(config.readAsBytesSync(), originalConfig);
+    expect(plist.existsSync(), isFalse);
+    expect(appBytecode.readAsBytesSync(), [10, 20, 30]);
+    expect(appSigned.readAsBytesSync(), [40, 50]);
   });
 
   for (final binary in [false, true]) {
@@ -102,8 +173,21 @@ void initialization() {}
             PropertyListSerialization.stringWithPropertyList(previous),
           );
         }
-        await syncIosConfig(root);
+        await buildPlatforms(root, syncConfig: true);
         assertBytecodeConfig(address, channel);
+        expect(appBytecode.existsSync(), isTrue);
+        expect(appSigned.existsSync(), isFalse);
+        expect(
+          appBytecode.readAsBytesSync(),
+          isNot(bytecode.readAsBytesSync()),
+        );
+        final empty = Program.read(appBytecode.readAsBytesSync().buffer);
+        expect(
+          empty.typedProgram.exports.any(
+            (e) => e.library == moduleLibrary && e.name == moduleEntrypoint,
+          ),
+          isTrue,
+        );
         final updatedSource = source.readAsStringSync();
         expect(updatedSource, isNot(contains('old.example')));
         expect(updatedSource, isNot(contains('old-channel')));
@@ -139,7 +223,7 @@ void initialization() {}
         );
         final sourceBytes = source.readAsBytesSync();
         final compiledBytes = bytecode.readAsBytesSync();
-        await syncIosConfig(root);
+        await buildPlatforms(root, syncConfig: true);
         expect(plist.readAsBytesSync(), plistBytes);
         expect(source.readAsBytesSync(), sourceBytes);
         expect(bytecode.readAsBytesSync(), compiledBytes);
@@ -158,7 +242,7 @@ void initialization() {}
     plist.writeAsStringSync(
       PropertyListSerialization.stringWithPropertyList(previous),
     );
-    await syncIosConfig(root);
+    await buildPlatforms(root, syncConfig: true);
     final updated = readPlist();
     expect(updated.containsKey('PlatformPatchURL'), isFalse);
     expect(updated['FacebookAppID'], '1111');
@@ -175,7 +259,7 @@ void initialization() {}
       PropertyListSerialization.stringWithPropertyList(previous),
     );
     final original = source.readAsBytesSync();
-    await syncIosConfig(root);
+    await buildPlatforms(root, syncConfig: true);
     expect(source.readAsBytesSync(), original);
     assertBytecodeConfig('https://old.example/api', 'old-channel');
   });
@@ -188,10 +272,24 @@ void initialization() {}
       );
       bytecode.writeAsBytesSync([10, 20, 30]);
       signed.writeAsBytesSync([40, 50]);
+      appBytecode.writeAsBytesSync([60]);
+      appSigned.writeAsBytesSync([70]);
       Future<void> assertFailedWithoutWriting() async {
-        final files = [source, plist, bytecode, signed, config];
+        final files = [
+          source,
+          appSource,
+          plist,
+          bytecode,
+          signed,
+          appBytecode,
+          appSigned,
+          config,
+        ];
         final originals = [for (final file in files) file.readAsBytesSync()];
-        await expectLater(syncIosConfig(root), throwsA(anything));
+        await expectLater(
+          buildPlatforms(root, syncConfig: true),
+          throwsA(anything),
+        );
         for (var i = 0; i < files.length; i++) {
           expect(
             files[i].readAsBytesSync(),

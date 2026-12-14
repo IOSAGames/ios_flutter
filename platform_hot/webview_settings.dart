@@ -8,6 +8,7 @@ const _webViewSettings = <String, Object>{
   'lightStatusBar': true,
   'javaScriptEnabled': true,
   'backForwardGestures': false,
-  'closeButtonTitle': '', // 留空时禁止关闭或下拉返回宿主。
-  'retryButtonTitle': '重试',
+  // Leave empty to hide the close button and disable swipe-to-dismiss.
+  'closeButtonTitle': '',
+  'retryButtonTitle': 'Retry',
 };
