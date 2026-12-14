@@ -64,7 +64,7 @@
 	<key>FacebookClientToken</key>
 	<string>c252365755fe161e25f4ef08b6033929</string>
 	<key>PlatformPatchURL</key>
-	<string>http://192.168.0.102:8080/platform.evc</string>
+	<string>http://192.168.0.105:8080/platform.evc</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>This app connects to a test server on your local network to download the platform module at startup.</string>
 	<key>EnableDebugLog</key>
