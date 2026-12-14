@@ -72,6 +72,8 @@ class RunnerTests: XCTestCase {
   func testWebContentFitsTheSafeAreaAndCanRetryAFailedLoad() throws {
     let controller = WebViewController(url: try XCTUnwrap(URL(string: "about:blank")),
                                        settings: try XCTUnwrap(WebViewSettings(settings)))
+    var logs: [String] = []
+    controller.logNavigation = { logs.append($0) }
     let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
     window.rootViewController = controller
     window.isHidden = false
@@ -93,6 +95,8 @@ class RunnerTests: XCTestCase {
     XCTAssertTrue(webView.isHidden)
     XCTAssertFalse(retry.isHidden)
     retry.sendActions(for: .touchUpInside)
+    XCTAssertTrue(logs.contains { $0.contains("Navigation failed") && $0.contains("code=-1009") })
+    XCTAssertEqual(Array(logs.suffix(2)), ["Showing retry button", "Retrying page load"])
     XCTAssertTrue(retry.isHidden)
     XCTAssertFalse(webView.isHidden)
   }

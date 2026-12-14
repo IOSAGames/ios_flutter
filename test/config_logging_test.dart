@@ -85,6 +85,7 @@ void main() {
     bool enableLog = true,
     Map<String, String> runner = const {},
     List<int>? bytecode,
+    List<Map<String, Object>> messages = const [],
   }) async {
     responseBody = body;
     status = statusCode;
@@ -99,7 +100,22 @@ void main() {
       });
       try {
         await runZoned(
-          module.initialization,
+          () async {
+            await module.initialization();
+            for (final message in messages) {
+              final result = Completer<void>();
+              const codec = StandardMethodCodec();
+              messenger.handlePlatformMessage(
+                channel.name,
+                codec.encodeMethodCall(MethodCall('webMessage', message)),
+                (data) {
+                  codec.decodeEnvelope(data!);
+                  result.complete();
+                },
+              );
+              await result.future;
+            }
+          },
           zoneSpecification: ZoneSpecification(
             print: (_, _, _, message) => logs.add(message),
           ),
@@ -125,10 +141,22 @@ void main() {
       expect(
         logs,
         containsAllInOrder([
+          contains('[init] Starting platform initialization'),
+          contains('[att] Requesting tracking authorization'),
+          contains('[att] Authorization returned status=0'),
           contains('Config request body'),
           contains('Config request failed while sending the POST request'),
           contains('credentials from Info.plist'),
+          contains('[address] Selected address from TestUserID'),
+          contains('[bridge] postMessage handler registered'),
+          contains('[music] Host music pause accepted'),
+          contains('[webview] Requesting presentation'),
+          contains('[init] Finished. Runner accepted WebView presentation'),
         ]),
+      );
+      expect(
+        logs,
+        everyElement(matches(r'^\[platform\] \[hot \+\d+ms\] \[\w+\] ')),
       );
       expect(calls.map((call) => call.method), [
         'requestTrackingAuthorization',
@@ -141,6 +169,7 @@ void main() {
         'https://web.example/test.html',
       );
       expect(logs.join(), isNot(contains('local-test-token')));
+      expect(logs.join(), isNot(contains('web.example')));
     },
   );
 
@@ -166,16 +195,23 @@ void main() {
       expect(jsonDecode(params)['timezone'], 'UTC+05:30');
       expect(
         logs,
-        contains('[platform] POST ${request.url} parameters $params'),
+        containsAllInOrder([
+          contains('POST ${request.url} parameters $params'),
+          contains('Config request body ${request.body}'),
+          contains('Config HTTP 200 response body $body'),
+          contains('Decrypting v2 payload'),
+          contains('Decoded 2 string fields'),
+          contains('Applied 1 user options'),
+          contains('Skipping Facebook SDK initialization'),
+          contains('Checking legacy UserDefaults'),
+          contains('Finished without WebView'),
+        ]),
       );
-      expect(logs, contains('[platform] Config request body ${request.body}'));
-      expect(logs, contains('[platform] Config HTTP 200 response body $body'));
       final decoded = logs.singleWhere(
         (line) => line.contains('Decrypted config response body'),
       );
       expect(decoded, contains('"platform_token":"[REDACTED]"'));
       expect(decoded, contains('"player_info_1":"Test"'));
-      expect(logs.last, contains('Skipping Facebook SDK initialization'));
       expect(logs.join(), isNot(contains('secret-value')));
     },
   );
@@ -187,68 +223,153 @@ void main() {
       expect(requests.single.url.path, '/platform/config');
       expect(
         logs,
-        contains(
-          '[platform] Config HTTP 503 response body Service unavailable',
-        ),
+        containsAllInOrder([
+          contains('Config HTTP 503 response body Service unavailable'),
+          contains('HTTP 503 rejected'),
+        ]),
       );
       await launch('', bytecode: compile('ftp://127.0.0.1:${server.port}'));
       expect(requests, hasLength(1));
       expect(
         logs,
         contains(
-          '[platform] Config request failed before receiving a response. Expected an HTTP or HTTPS URL.',
+          contains(
+            'Config request failed before receiving a response. Expected an HTTP or HTTPS URL.',
+          ),
         ),
       );
     },
   );
 
-  test('reports Facebook credential source and the native call outcome', () async {
+  test(
+    'reports Facebook credential source and the native call outcome',
+    () async {
+      final encrypted = AesCbc.encrypt(
+        'ios-platform-api-v2',
+        jsonEncode({
+          'platform_id': '111111111111',
+          'platform_token': 'remote-secret-token',
+        }),
+      );
+      await launch(jsonEncode({'data': 'v2:$encrypted'}));
+      expect(
+        logs,
+        containsAllInOrder([
+          contains(
+            'Initializing the Facebook SDK with credentials from config',
+          ),
+          contains('Native Facebook SDK initialization call completed'),
+        ]),
+      );
+      expect(logs.join(), isNot(contains('remote-secret-token')));
+      expect(logs.join(), isNot(contains('111111111111')));
+
+      logs.clear();
+      const local = {
+        'FacebookAppID': '222222222222',
+        'FacebookClientToken': 'local-secret-token',
+      };
+      await launch('', statusCode: 503, runner: local);
+      expect(
+        logs,
+        containsAllInOrder([
+          contains(
+            'Initializing the Facebook SDK with credentials from Info.plist',
+          ),
+          contains('Facebook SDK initialization failed (native_error)'),
+        ]),
+      );
+      expect(logs.join(), isNot(contains('local-secret-token')));
+      expect(logs.join(), isNot(contains('call completed')));
+
+      logs.clear();
+      await launch('', statusCode: 503, runner: local, enableLog: false);
+      final ids = calls
+          .where((call) => call.method == 'initializeFacebook')
+          .map((call) => call.arguments['appId']);
+      expect(ids, ['111111111111', '222222222222', '222222222222']);
+      expect(logs, isEmpty);
+    },
+  );
+
+  test('logs remote and cached address selection and message decisions without private values', () async {
+    final directory = await Directory.systemTemp.createTemp('platform-logs-');
+    addTearDown(() => directory.delete(recursive: true));
+    final runner = {
+      'moduleDataDirectory': directory.path,
+      'TestUserID': 'invalid',
+    };
+    const address = 'https://web.example/play?session=private-session';
     final encrypted = AesCbc.encrypt(
       'ios-platform-api-v2',
       jsonEncode({
-        'platform_id': '111111111111',
-        'platform_token': 'remote-secret-token',
+        'su': address,
+        'privacyurl': 'https://web.example/private-page',
+        'extra': [
+          {'api_key': 'private-key'},
+          {'detail': 'password=private-password'},
+        ],
       }),
     );
-    await launch(jsonEncode({'data': 'v2:$encrypted'}));
+    await launch(
+      jsonEncode({'data': 'v2:$encrypted'}),
+      runner: runner,
+      messages: const [
+        {
+          'name': 'openWindow',
+          'parameters': {'url': address},
+        },
+        {
+          'name': 'Purchased',
+          'parameters': {'value': 1},
+        },
+        {
+          'name': 'Purchased',
+          'parameters': {'value': 1, 'currency': 'USD'},
+        },
+        {'name': 'private-event', 'parameters': {}},
+      ],
+    );
     expect(
       logs,
       containsAllInOrder([
-        '[platform] Initializing the Facebook SDK with credentials from config',
-        '[platform] Native Facebook SDK initialization call completed',
+        contains('Rejected invalid address from TestUserID'),
+        contains('Selected address from config.su'),
+        contains('Address saved'),
+        contains('Forwarding openURL'),
+        contains('Purchase requires a currency'),
+        contains('Forwarding logPurchase'),
+        contains('Forwarding logEvent'),
       ]),
     );
-    expect(logs.join(), isNot(contains('remote-secret-token')));
-
+    expect(logs.join(), isNot(contains('private-')));
+    expect(logs.join(), isNot(contains('web.example')));
+    expect(logs.join(), isNot(contains(directory.path)));
     logs.clear();
-    const local = {
-      'FacebookAppID': '222222222222',
-      'FacebookClientToken': 'local-secret-token',
-    };
-    await launch('', statusCode: 503, runner: local);
+    await launch('{"data":"v2:bad"}', runner: runner);
     expect(
       logs,
       containsAllInOrder([
-        '[platform] Initializing the Facebook SDK with credentials from Info.plist',
-        '[platform] Facebook SDK initialization failed (native_error)',
+        contains('Invalid or empty decrypted payload'),
+        contains('Checking saved address'),
+        contains('Selected address from file cache'),
       ]),
     );
-    expect(logs.join(), isNot(contains('local-secret-token')));
-    expect(logs.join(), isNot(contains('call completed')));
-
-    logs.clear();
-    await launch('', statusCode: 503, runner: local, enableLog: false);
-    final ids = calls
-        .where((call) => call.method == 'initializeFacebook')
-        .map((call) => call.arguments['appId']);
-    expect(ids, ['111111111111', '222222222222', '222222222222']);
-    expect(logs, isEmpty);
+    expect(logs.join(), isNot(contains('private-')));
   });
 
   test(
     'logging disabled sends the request without printing API data',
     () async {
-      await launch('', statusCode: 204, enableLog: false);
+      await launch(
+        '',
+        statusCode: 204,
+        enableLog: false,
+        runner: const {'TestUserID': 'https://web.example/'},
+        messages: const [
+          {'name': 'Purchased', 'parameters': {}},
+        ],
+      );
       expect(requests, hasLength(1));
       expect(logs, isEmpty);
     },

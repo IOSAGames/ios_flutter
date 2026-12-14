@@ -62,9 +62,16 @@ final class WebEventBridge: NSObject, WKScriptMessageHandler {
 
   func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
     let source = message.frameInfo.securityOrigin
-    guard accepts(mainFrame: message.frameInfo.isMainFrame, scheme: source.protocol, host: source.host, port: source.port),
-          let envelope = message.body as? [String: Any], let body = envelope["body"] as? [String: Any],
-          JSONSerialization.isValidJSONObject(body) else { return }
+    guard accepts(mainFrame: message.frameInfo.isMainFrame, scheme: source.protocol, host: source.host, port: source.port) else {
+      PlatformLog.write("[bridge] Rejected message from untrusted frame or origin")
+      return
+    }
+    guard let envelope = message.body as? [String: Any], let body = envelope["body"] as? [String: Any],
+          JSONSerialization.isValidJSONObject(body) else {
+      PlatformLog.write("[bridge] Rejected malformed message envelope")
+      return
+    }
+    PlatformLog.write("[bridge] Passing web message to platform")
     send(body, WebViewController.webURL(from: envelope["requestedURL"]))
   }
 }
@@ -86,6 +93,9 @@ final class PlatformWebWindow {
     self.window = overlay
     self.session = session
     browser.onClose = { [weak self] in self?.close(session: session) }
+    if PlatformLog.enabled {
+      browser.logNavigation = { PlatformLog.write("[webview] \($0)") }
+    }
     if browser.modalPresentationStyle == .fullScreen {
       overlay.rootViewController = browser
       overlay.makeKeyAndVisible()
@@ -108,6 +118,7 @@ final class PlatformWebWindow {
     overlay.rootViewController = nil
     if restoreHost, let host = host, !host.isHidden { host.makeKey() }
     self.host = nil
+    PlatformLog.write("[webview] Platform window closed")
     onClosed?(session)
   }
 }
@@ -131,6 +142,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, UIAdaptiv
   private let retryButton = UIButton(type: .system)
   private let loading = UIActivityIndicatorView(style: .large)
   var onClose: (() -> Void)?
+  var logNavigation: ((String) -> Void)?
 
   init(url: URL, settings: WebViewSettings, script: String = "", onEvent: @escaping ([String: Any], URL?) -> Void = { _, _ in }) {
     self.settings = settings
@@ -230,6 +242,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, UIAdaptiv
   }
 
   @objc private func loadPage() {
+    if !retryButton.isHidden { logNavigation?("Retrying page load") }
     retryButton.isHidden = true
     webView.isHidden = false
     webView.load(URLRequest(url: retryURL))
@@ -241,26 +254,35 @@ final class WebViewController: UIViewController, WKNavigationDelegate, UIAdaptiv
     if let url = Self.webURL(from: url?.absoluteString) { retryURL = url }
     webView.isHidden = true
     retryButton.isHidden = false
+    logNavigation?("Showing retry button")
   }
 
   private func showRetry(for error: Error) {
     let failure = error as NSError
     if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+    logNavigation?("Navigation failed (\(failure.domain), code=\(failure.code))")
     showRetry(at: failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
   }
 
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    logNavigation?("Navigation started")
     loading.startAnimating()
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    logNavigation?("Navigation finished")
     loading.stopAnimating()
   }
 
   func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-    if !settings.retryButtonTitle.isEmpty, navigationResponse.isForMainFrame,
-       let response = navigationResponse.response as? HTTPURLResponse, response.statusCode >= 400 {
+    guard navigationResponse.isForMainFrame,
+          let response = navigationResponse.response as? HTTPURLResponse else {
+      decisionHandler(.allow)
+      return
+    }
+    logNavigation?("Main frame HTTP \(response.statusCode)")
+    if !settings.retryButtonTitle.isEmpty, response.statusCode >= 400 {
       showRetry(at: response.url)
       decisionHandler(.cancel)
     } else {
@@ -277,6 +299,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, UIAdaptiv
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    logNavigation?("Web content process terminated")
     showRetry(at: webView.url)
   }
 }

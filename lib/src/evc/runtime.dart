@@ -10,19 +10,22 @@ import 'contract.dart';
 import 'host_bridge.dart';
 
 final class PlatformModule {
-  PlatformModule._(this._runtime, this._configuration)
-    : _host = RunnerHost(_runtime);
+  PlatformModule._(this._runtime, this._configuration, this._host);
 
   factory PlatformModule.load(
     List<int> bytes,
-    Map<String, String> configuration,
-  ) {
+    Map<String, String> configuration, {
+    void Function(String)? log,
+  }) {
     // A verified payload can be a view of a larger signed file.
+    log?.call('[load] Reading EVC program');
     final program = Program.read(Uint8List.fromList(bytes).buffer);
+    log?.call('[load] Checking $moduleLibrary entrypoint $moduleEntrypoint');
     if (!program.typedProgram.exports.any(
       (entry) =>
           entry.library == moduleLibrary && entry.name == moduleEntrypoint,
     )) {
+      log?.call('[load] Missing initialization entrypoint');
       throw const FormatException('Missing platform initialization entrypoint');
     }
     final runtime = Runtime.ofProgram(program)..grant(NetworkPermission.any);
@@ -31,13 +34,23 @@ final class PlatformModule {
         dataDirectory.isNotEmpty &&
         Directory(dataDirectory).isAbsolute) {
       runtime.grant(FilesystemPermission.directory(dataDirectory));
+      log?.call('[load] Granted access to module data directory');
+    } else {
+      log?.call(
+        '[load] No absolute module data directory. File access disabled',
+      );
     }
     // Native callbacks in a capability map can return MethodChannel futures.
     runtime.addTypeAutowrapper(
       (value) => value is Future ? $Future.wrap(value, runtime: runtime) : null,
     );
+    log?.call('[load] Initializing EVC runtime with network access');
     runtime.initialize();
-    return PlatformModule._(runtime, Map.unmodifiable(configuration));
+    return PlatformModule._(
+      runtime,
+      Map.unmodifiable(configuration),
+      RunnerHost(runtime, log: log),
+    );
   }
 
   final Runtime _runtime;
@@ -66,11 +79,17 @@ final class PlatformModule {
       timer?.cancel();
       if (waiting) {
         elapsed.stop();
+        _host.log?.call('[att] Paused initialization timer');
         return;
       }
       elapsed.start();
-      timer = Timer(timeout - elapsed.elapsed, () {
+      final remaining = timeout - elapsed.elapsed;
+      _host.log?.call(
+        '[init] Active time remaining=${remaining.inMilliseconds}ms',
+      );
+      timer = Timer(remaining, () {
         if (!pending.isCompleted) {
+          _host.log?.call('[init] Initialization timed out');
           pending.completeError(
             TimeoutException('Platform initialization', timeout),
           );

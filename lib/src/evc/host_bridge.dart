@@ -9,11 +9,12 @@ import '../host_channel.dart';
 
 /// Native capabilities available to one loaded module.
 final class RunnerHost {
-  RunnerHost(this._runtime);
+  RunnerHost(this._runtime, {this.log});
 
   static int _nextId = 0;
   static RunnerHost? _channelOwner;
   final Runtime _runtime;
+  final void Function(String)? log;
   final String _session =
       '${DateTime.now().microsecondsSinceEpoch}-${_nextId++}';
   bool _closed = false;
@@ -50,9 +51,11 @@ final class RunnerHost {
       final status = await hostChannel.invokeMethod<int>(
         'requestTrackingAuthorization',
       );
+      if (status == null) log?.call('[att] No native status. Using 0');
       return status ?? 0;
-    } catch (_) {
+    } catch (error) {
       // An unavailable authorization API never grants permission.
+      log?.call('[att] Native request failed (${error.runtimeType}). Using 0');
       return 0;
     } finally {
       onTrackingWait?.call(false);
@@ -95,8 +98,14 @@ final class RunnerHost {
         settings: settings,
         script: script,
       );
-    } catch (_) {
+    } catch (error) {
       MusicService.instance.resumeFor(this);
+      final reason = error is PlatformException
+          ? error.code
+          : error.runtimeType;
+      log?.call(
+        '[webview] Presentation failed ($reason). Released music pause',
+      );
       rethrow;
     }
   }
@@ -110,12 +119,14 @@ final class RunnerHost {
   void _listen() {
     if (identical(_channelOwner, this)) return;
     _channelOwner = this;
+    log?.call('[bridge] Listening for native platform messages');
     hostChannel.setMethodCallHandler((call) async {
       if (_closed) return null;
       if (call.method == 'platformWebPageClosed') {
         if (call.arguments == _session) {
           _presented = false;
           MusicService.instance.resumeFor(this);
+          log?.call('[webview] Page closed. Released music pause');
         }
         return null;
       }
@@ -124,7 +135,10 @@ final class RunnerHost {
       }
       final message = call.arguments;
       final callback = _callback;
-      if (message is! Map || callback == null) return null;
+      if (message is! Map || callback == null) {
+        log?.call('[bridge] Ignored invalid message or missing handler');
+        return null;
+      }
       final result = callback.call(
         _runtime,
         null,
@@ -142,14 +156,18 @@ final class RunnerHost {
     onTrackingWait = null;
     _callback = null;
     MusicService.instance.resumeFor(this);
+    log?.call('[cleanup] Closed bridge and released music pause');
     if (identical(_channelOwner, this)) {
       hostChannel.setMethodCallHandler(null);
       _channelOwner = null;
     }
     if (_presented) {
       // Do not hold startup hostage to a native presentation that timed out.
+      log?.call('[webview] Requesting dismissal');
       unawaited(
-        WebViewService.dismissPlatform(_session).catchError((Object _) {}),
+        WebViewService.dismissPlatform(_session).catchError((Object error) {
+          log?.call('[webview] Dismissal failed (${error.runtimeType})');
+        }),
       );
     }
   }

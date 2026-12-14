@@ -3,6 +3,18 @@ import FacebookCore
 import Flutter
 import UIKit
 
+enum PlatformLog {
+  static let enabled = Bundle.main.object(forInfoDictionaryKey: "EnableDebugLog") as? Bool ?? false
+  private static let start = ProcessInfo.processInfo.systemUptime
+
+  static func write(_ message: String) {
+    guard enabled else { return }
+    let origin = start
+    let elapsed = Int((ProcessInfo.processInfo.systemUptime - origin) * 1000)
+    NSLog("[platform] [ios +%ldms] %@", elapsed, message)
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -47,6 +59,7 @@ import UIKit
       resolveTrackingAuthorization()
 
     case "getRunnerConfiguration":
+      PlatformLog.write("[startup] Reading Runner configuration")
       result(runnerConfiguration())
 
     case "dismissPlatformWebPage":
@@ -80,6 +93,7 @@ import UIKit
         return
       }
       if platformWindow.session == session {
+        PlatformLog.write("[webview] Platform window already visible")
         result(nil)
         return
       }
@@ -91,9 +105,11 @@ import UIKit
         }
       }
       guard platformWindow.show(browser, above: host, session: session) else {
+        PlatformLog.write("[webview] Cannot create platform window")
         result(FlutterError(code: "host_busy", message: "Cannot show platform window.", details: nil))
         return
       }
+      PlatformLog.write("[webview] Platform window visible above host")
       result(nil)
 
     case "initializeFacebook":
@@ -109,6 +125,9 @@ import UIKit
         applyTrackingConsent(ATTrackingManager.trackingAuthorizationStatus)
         facebookInitialized = true
         AppEvents.shared.activateApp()
+        PlatformLog.write("[facebook] SDK configured and app activated")
+      } else {
+        PlatformLog.write("[facebook] SDK already configured")
       }
       result(nil)
 
@@ -135,7 +154,7 @@ import UIKit
       "region": Locale(identifier: language).regionCode ?? Locale.current.regionCode ?? "",
       "timezone": zone.identifier,
       "offsetMinutes": String(zone.secondsFromGMT() / 60),
-      "EnableDebugLog": String(Bundle.main.object(forInfoDictionaryKey: "EnableDebugLog") as? Bool ?? false),
+      "EnableDebugLog": String(PlatformLog.enabled),
     ]
     for key in ["PlatformPatchURL", "TestUserID", "PrivacyUrl", "FacebookAppID", "FacebookClientToken"] {
       config[key] = Bundle.main.object(forInfoDictionaryKey: key) as? String
@@ -147,7 +166,12 @@ import UIKit
         config[key] = value as? String
       }
     }
-    config["moduleDataDirectory"] = try? moduleDataDirectory().path
+    do {
+      config["moduleDataDirectory"] = try moduleDataDirectory().path
+      PlatformLog.write("[cache] Module directory ready")
+    } catch {
+      PlatformLog.write("[cache] Cannot prepare module directory (code=\((error as NSError).code))")
+    }
     return config
   }
 
@@ -163,18 +187,35 @@ import UIKit
   private func performNativeAction(_ args: [String: Any], requestedURL: URL?) {
     switch args["command"] as? String {
     case "openURL":
-      guard let url = WebViewController.webURL(from: args["url"]), url == requestedURL else { return }
-      UIApplication.shared.open(url)
+      guard let url = WebViewController.webURL(from: args["url"]), url == requestedURL else {
+        PlatformLog.write("[bridge] Rejected invalid or mismatched openURL")
+        return
+      }
+      UIApplication.shared.open(url, options: [:]) { opened in
+        PlatformLog.write("[bridge] External URL opened=\(opened)")
+      }
     case "logEvent", "logPurchase":
-      guard facebookInitialized, let name = args["name"] as? String, !name.isEmpty,
+      guard facebookInitialized else {
+        PlatformLog.write("[facebook] Ignored event. SDK unavailable")
+        return
+      }
+      guard let name = args["name"] as? String, !name.isEmpty,
             let value = args["value"] as? NSNumber, value.doubleValue.isFinite,
-            let currency = args["currency"] as? String else { return }
+            let currency = args["currency"] as? String else {
+        PlatformLog.write("[facebook] Ignored invalid event fields")
+        return
+      }
       if args["command"] as? String == "logPurchase" {
-        guard !currency.isEmpty else { return }
+        guard !currency.isEmpty else {
+          PlatformLog.write("[facebook] Ignored purchase without currency")
+          return
+        }
         AppEvents.shared.logPurchase(amount: value.doubleValue, currency: currency)
+        PlatformLog.write("[facebook] Purchase forwarded to SDK")
       } else {
         let params: [AppEvents.ParameterName: Any] = currency.isEmpty ? [:] : [.currency: currency]
         AppEvents.shared.logEvent(AppEvents.Name(rawValue: name), valueToSum: value.doubleValue, parameters: params)
+        PlatformLog.write("[facebook] Event forwarded to SDK")
       }
     default:
       break
@@ -190,16 +231,24 @@ import UIKit
     guard !trackingWaiters.isEmpty, !requestingTracking else { return }
     let status = ATTrackingManager.trackingAuthorizationStatus
     guard status == .notDetermined else {
+      PlatformLog.write("[att] Using existing authorization decision")
       finishTracking(status)
       return
     }
-    guard UIApplication.shared.applicationState == .active else { return }
+    guard UIApplication.shared.applicationState == .active else {
+      PlatformLog.write("[att] Waiting for active application")
+      return
+    }
     requestingTracking = true
+    PlatformLog.write("[att] Requesting system authorization")
     ATTrackingManager.requestTrackingAuthorization { [weak self] status in
       DispatchQueue.main.async {
         guard let self = self else { return }
         self.requestingTracking = false
-        if status == .notDetermined && UIApplication.shared.applicationState != .active { return }
+        if status == .notDetermined && UIApplication.shared.applicationState != .active {
+          PlatformLog.write("[att] Request interrupted. Waiting for application to resume")
+          return
+        }
         self.finishTracking(status)
       }
     }

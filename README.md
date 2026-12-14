@@ -30,6 +30,18 @@ dart run tool/menu.dart
 
 Debug、Profile、Release 共用这一流程。热更管理器重复调用返回同一份结果，取值为 `success`、`skipped`、`downloadFailed`、`loadFailed` 或 `initFailed`。
 
+### 查看 Platform 日志
+
+在 Xcode 中将 Runner 的 `EnableDebugLog` 设为 `YES`，重新运行后在控制台筛选 `[platform]`。每行的 `+Nms` 是该层自开始计时起的累计时间。跨层排查时请看控制台时间戳。
+
+| 标记 | 可查看的步骤 |
+| --- | --- |
+| `[host` | 下载次数、HTTP 状态、重试间隔、验签、EVC 加载、初始化超时及最终的 `Platform result=` |
+| `[hot` | ATT 结果、配置请求与解密、Facebook 凭据来源、网页地址选择和缓存、音乐暂停与网页消息处理 |
+| `[ios` | ATT 等待与系统请求、原生窗口展示、网页导航和重试、消息校验及 SDK 事件转发 |
+
+`Platform result=success` 表示模块初始化完成。确认网页加载完成请查找 `[webview] Navigation finished`。调试日志包含配置请求参数和部分响应内容，排查结束后请关闭开关。
+
 ## 宿主和平台模块
 
 | 位置 | 职责 |

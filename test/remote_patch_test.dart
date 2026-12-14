@@ -59,6 +59,7 @@ void main() {
   late String publisherKey;
   late String patchUrl;
   late int requests;
+  late bool enableLog;
 
   late List<int> probe;
   const present =
@@ -78,12 +79,14 @@ void main() {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     calls = [];
     requests = 0;
+    enableLog = false;
     patchUrl = 'http://127.0.0.1:${server.port}/module.evc';
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       if (call.method == 'getRunnerConfiguration') {
         return {
           'PlatformPatchURL': patchUrl,
+          'EnableDebugLog': enableLog.toString(),
           'TestUserID': 'https://test.example/',
         };
       }
@@ -107,32 +110,40 @@ void main() {
         return result;
       }, overrides ?? _LoopbackOverrides(server.port));
 
+  List<String> captureLogs({bool enabled = true}) {
+    enableLog = enabled;
+    final messages = <String>[];
+    final original = debugPrint;
+    debugPrint = (message, {wrapWidth}) => messages.add(message ?? '');
+    addTearDown(() => debugPrint = original);
+    return messages;
+  }
+
   test(
     'socket failures log the destination and OS error on each attempt',
     () async {
-      final messages = <String>[];
-      final original = debugPrint;
-      debugPrint = (message, {wrapWidth}) => messages.add(message ?? '');
-      addTearDown(() => debugPrint = original);
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        calls.add(call);
-        return {
-          'PlatformPatchURL':
-              'http://127.0.0.1:8080/platform.evc?token=private',
-          'EnableDebugLog': 'true',
-        };
-      });
+      final logs = captureLogs();
+      patchUrl = 'http://127.0.0.1:8080/platform.evc?token=private';
 
       await start(_UnavailableNetwork());
 
       expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
+      expect(logs, everyElement(matches(r'^\[platform\] \[host \+\d+ms\] ')));
+      expect(
+        logs.where((line) => line.contains('Retrying in 1000ms')),
+        hasLength(2),
+      );
+      expect(logs.last, contains('Platform result=downloadFailed'));
+      expect(logs.join(), isNot(contains('private')));
+      final messages = logs
+          .where((line) => line.contains('download failed'))
+          .toList();
       expect(messages, hasLength(3));
       for (var i = 0; i < messages.length; i++) {
         expect(messages[i], contains('download failed (${i + 1}/3)'));
         expect(messages[i], contains('http://127.0.0.1:8080'));
         expect(messages[i], contains('No route to host'));
         expect(messages[i], contains('65'));
-        expect(messages[i], isNot(contains('private')));
       }
     },
   );
@@ -153,6 +164,7 @@ void main() {
   }
 
   test('a patch signed with the wrong key is rejected immediately', () async {
+    final logs = captureLogs();
     final patch = await build.signPlatform(probe, await Ed25519().newKeyPair());
     server.listen((req) async {
       requests++;
@@ -160,6 +172,14 @@ void main() {
       await req.response.close();
     });
     expect(await start(), app.PlatformResult.loadFailed);
+    expect(
+      logs,
+      containsAllInOrder([
+        contains('Verifying Ed25519'),
+        contains('Signature verification failed'),
+        contains('Platform result=loadFailed'),
+      ]),
+    );
     expect(requests, 1);
     expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
   });
@@ -336,6 +356,7 @@ Future<void> initialization(Map host, Map configuration) async {
   });
 
   test('two failures then verified remote EVC module initializes on the third attempt', () async {
+    final logs = captureLogs();
     final patch = await build.signPlatform(probe, signer);
     server.listen((req) async {
       requests++;
@@ -348,6 +369,24 @@ Future<void> initialization(Map host, Map configuration) async {
       await req.response.close();
     });
     await start();
+    expect(
+      logs,
+      containsAllInOrder([
+        contains('Received Runner configuration'),
+        contains('HTTP 503'),
+        contains('Retrying in 1000ms'),
+        contains('HTTP 503'),
+        contains('Retrying in 1000ms'),
+        contains('HTTP 200'),
+        contains('Received ${patch.length} bytes (3/3)'),
+        contains('Signature verified'),
+        contains('Reading EVC program'),
+        contains('Initializing EVC runtime'),
+        contains('Starting initialization'),
+        contains('Platform result=success'),
+      ]),
+    );
+    expect(logs.join(), isNot(contains('test.example')));
     expect(requests, 3);
     expect(calls.map((c) => c.method), [
       'getRunnerConfiguration',
@@ -394,6 +433,7 @@ Future<void> initialization(Map host, Map configuration) async {
   });
 
   test('unsigned EVC over HTTP never runs', () async {
+    final logs = captureLogs(enabled: false);
     final raw = probe;
     server.listen((req) async {
       requests++;
@@ -401,6 +441,7 @@ Future<void> initialization(Map host, Map configuration) async {
       await req.response.close();
     });
     expect(await start(), app.PlatformResult.loadFailed);
+    expect(logs, isEmpty);
     expect(requests, 1);
     expect(calls.map((c) => c.method), ['getRunnerConfiguration']);
   });

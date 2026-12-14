@@ -11,62 +11,97 @@ const _appAddress = 'http://99.83.141.176/api';
 const _appChannel = '146';
 final _userConfig = <String, String>{};
 
+// Each EVC runtime owns its clock and callbacks, including later web events.
+final _clock = Stopwatch();
+void Function(String)? _log;
+
+void _debugLog(String message) {
+  // ignore: avoid_print
+  print('[platform] [hot +${_clock.elapsedMilliseconds}ms] $message');
+}
+
 Future<void> initialization(Map host, Map<String, String> configuration) async {
+  if (configuration['EnableDebugLog'] == 'true') {
+    _clock.start();
+    _log = _debugLog;
+  }
+  _log?.call('[init] Starting platform initialization');
   // Older Runners have already requested ATT before loading the module.
   if (host.containsKey('requestTrackingAuthorization')) {
-    await host['requestTrackingAuthorization']();
+    _log?.call('[att] Requesting tracking authorization');
+    final status = await host['requestTrackingAuthorization']();
+    _log?.call(
+      '[att] Authorization returned status=$status (${_trackingStatus(status)})',
+    );
+  } else {
+    _log?.call('[att] Skipped. Legacy Runner handles authorization');
   }
-  final log = configuration['EnableDebugLog'] == 'true' ? _debugLog : null;
 
-  final config = await _requestConfig(configuration, log);
+  final config = await _requestConfig(configuration);
   _userConfig.addAll(_readOptions(configuration, config));
+  _log?.call('[config] Applied ${_userConfig.length} user options');
+  await _initializeFacebook(host, configuration, config);
+
+  final url = await _selectAddress(configuration, config);
+  if (url.isEmpty) {
+    _log?.call('[init] Finished without WebView. No valid address');
+    return;
+  }
+  _log?.call('[bridge] Registering postMessage handler');
+  host['registerPostMessage'](_handlePostMessage);
+  _log?.call('[bridge] postMessage handler registered');
+  if (host.containsKey('pauseHostMusic')) {
+    _log?.call('[music] Requesting host music pause');
+    await host['pauseHostMusic']();
+    _log?.call('[music] Host music pause accepted');
+  } else {
+    _log?.call('[music] Skipped. Runner has no pause capability');
+  }
+  _log?.call('[webview] Requesting presentation above the host');
+  await host['presentWebPage'](url, _webViewSettings, _postMessageScript);
+  _log?.call('[init] Finished. Runner accepted WebView presentation');
+}
+
+String _trackingStatus(dynamic status) {
+  if (status == 0) return 'not determined';
+  if (status == 1) return 'restricted';
+  if (status == 2) return 'denied';
+  if (status == 3) return 'authorized';
+  return 'unknown';
+}
+
+Future<void> _initializeFacebook(
+  Map host,
+  Map<String, String> configuration,
+  Map<String, String> config,
+) async {
+  _log?.call('[facebook] Checking remote credentials');
   var id = (config['platform_id'] ?? '').trim();
   var token = (config['platform_token'] ?? '').trim();
   var source = 'config';
   if (!_validCredentials(id, token)) {
+    _log?.call(
+      '[facebook] Missing or invalid remote credentials. Checking Info.plist',
+    );
     id = (configuration['FacebookAppID'] ?? '').trim();
     token = (configuration['FacebookClientToken'] ?? '').trim();
     source = 'Info.plist';
   }
-  log?.call('Facebook app ID $id');
-  if (_validCredentials(id, token)) {
-    log?.call('Initializing the Facebook SDK with credentials from $source');
-    final error = await host['initializeFacebook'](id, token);
-    log?.call(
-      error == ''
-          ? 'Native Facebook SDK initialization call completed'
-          : 'Facebook SDK initialization failed ($error)',
+  if (!_validCredentials(id, token)) {
+    _log?.call(
+      '[facebook] Skipping Facebook SDK initialization. No valid credentials in config or Info.plist.',
     );
-  } else {
-    log?.call(
-      'Skipping Facebook SDK initialization. No valid credentials in config or Info.plist.',
-    );
+    return;
   }
-
-  var url = _webAddress(configuration['TestUserID'] ?? '');
-  if (url.isEmpty) {
-    url = _webAddress(config['su'] ?? '');
-    final directory = configuration['moduleDataDirectory'] ?? '';
-    if (url.isNotEmpty) {
-      await _saveAddress(directory, url, log);
-    } else {
-      url = await _readAddress(
-        directory,
-        configuration['platform.lastWebAddress'] ?? '',
-      );
-    }
-  }
-  if (url.isEmpty) return;
-  host['registerPostMessage'](_handlePostMessage);
-  if (host.containsKey('pauseHostMusic')) {
-    await host['pauseHostMusic']();
-  }
-  await host['presentWebPage'](url, _webViewSettings, _postMessageScript);
-}
-
-void _debugLog(String message) {
-  // ignore: avoid_print
-  print('[platform] $message');
+  _log?.call(
+    '[facebook] Initializing the Facebook SDK with credentials from $source',
+  );
+  final error = await host['initializeFacebook'](id, token);
+  _log?.call(
+    error == ''
+        ? '[facebook] Native Facebook SDK initialization call completed'
+        : '[facebook] Facebook SDK initialization failed ($error)',
+  );
 }
 
 Map<String, String> _readOptions(
@@ -105,33 +140,38 @@ String _timezone(Map<String, String> device) {
   return 'UTC${offset < 0 ? '-' : '+'}$hours:$minutes';
 }
 
-Future<Map<String, String>> _requestConfig(
-  Map<String, String> device,
-  void Function(String)? log,
-) async {
+Future<Map<String, String>> _requestConfig(Map<String, String> device) async {
   const url = '$_appAddress/platform/config';
   var stage = 'preparing the request';
   try {
+    _log?.call('[config] Preparing channel, language, region and timezone');
     final params = jsonEncode({
       'channel': _appChannel,
       'language': _deviceField(device, 'language', 'zh-CN'),
       'region': _deviceField(device, 'region', 'CN'),
       'timezone': _timezone(device),
     });
-    final body = jsonEncode({'payload': 'v2:${_encryptPayload(params)}'});
-    log?.call('POST $url parameters $params');
-    log?.call('Config request body $body');
-    stage = 'sending the POST request';
+    stage = 'validating the endpoint';
     final uri = Uri.parse(url);
     if ((uri.scheme != 'http' && uri.scheme != 'https') ||
         uri.host.isEmpty ||
         uri.userInfo.isNotEmpty ||
         uri.hasFragment) {
-      log?.call(
-        'Config request failed before receiving a response. Expected an HTTP or HTTPS URL.',
+      _log?.call(
+        '[config] Config request failed before receiving a response. Expected an HTTP or HTTPS URL.',
       );
       return {};
     }
+    _log?.call(
+      '[config] POST ${uri.scheme}://${uri.authority}${uri.path} parameters $params',
+    );
+    stage = 'encrypting the request';
+    final body = jsonEncode({'payload': 'v2:${_encryptPayload(params)}'});
+    _log?.call('[config] Encrypted v2 payload. Config request body $body');
+    stage = 'sending the POST request';
+    _log?.call(
+      '[config] Sending POST (timeout=10000ms, limit=256KiB, redirects disabled)',
+    );
     final client = HttpClient();
     late Map<String, Object> response;
     try {
@@ -146,20 +186,46 @@ Future<Map<String, String>> _requestConfig(
     final status = response['status'] as int;
     final text = response['body'] as String;
     stage = 'processing the response (HTTP $status)';
-    log?.call('Config HTTP $status response body ${_bodyForLog(text)}');
-    if (status < 200 || status >= 300) return {};
+    _log?.call(
+      '[config] Config HTTP $status response body ${_bodyForLog(text)}',
+    );
+    if (status < 200 || status >= 300) {
+      _log?.call(
+        '[config] HTTP $status rejected. Continuing without remote config',
+      );
+      return {};
+    }
+    _log?.call('[config] Parsing response envelope');
     final envelope = _stringFields(text);
     final data = envelope['data'] ?? '';
-    if (!data.startsWith('v2:')) return {};
+    if (!data.startsWith('v2:')) {
+      _log?.call(
+        data.isEmpty
+            ? '[config] Missing or empty data field'
+            : '[config] Unsupported payload version',
+      );
+      return {};
+    }
+    stage = 'decrypting the v2 payload';
+    _log?.call('[config] Decrypting v2 payload');
     final plain = _decryptPayload(data.substring(3));
-    log?.call('Decrypted config response body ${_bodyForLog(plain)}');
-    return _stringFields(plain);
+    if (plain.isEmpty) {
+      _log?.call('[config] Invalid or empty decrypted payload');
+      return {};
+    }
+    stage = 'decoding the decrypted config';
+    _log?.call('[config] Decrypted config response body ${_bodyForLog(plain)}');
+    final fields = _stringFields(plain);
+    _log?.call(
+      fields.isEmpty
+          ? '[config] No usable string fields in decrypted config'
+          : '[config] Decoded ${fields.length} string fields',
+    );
+    return fields;
   } catch (error) {
-    final message = error.toString().split('\n').first;
-    final safe = _embeddedCredential.hasMatch(message)
-        ? '[REDACTED]'
-        : message.substring(0, min(400, message.length));
-    log?.call('Config request failed while $stage ($safe)');
+    _log?.call(
+      '[config] Config request failed while $stage (${error.runtimeType})',
+    );
     return {};
   }
 }
@@ -170,17 +236,21 @@ Future<Map<String, Object>> _postConfig(
   String body,
 ) async {
   final request = await client.postUrl(uri);
+  _log?.call('[config] Connected. Writing request body');
   request.followRedirects = false;
   request.headers.set('Content-Type', 'application/json; charset=utf-8');
   request.add(utf8.encode(body));
   final response = await request.close();
+  _log?.call('[config] Received HTTP ${response.statusCode}. Reading response');
   final bytes = <int>[];
   await for (final chunk in response) {
     if (bytes.length + chunk.length > 256 * 1024) {
+      _log?.call('[config] Response exceeds 256KiB limit');
       throw const FormatException('Response too large');
     }
     bytes.addAll(chunk);
   }
+  _log?.call('[config] Received ${bytes.length} bytes. Decoding UTF-8');
   return {'status': response.statusCode, 'body': utf8.decode(bytes)};
 }
 
@@ -209,11 +279,11 @@ Map<String, String> _stringFields(String text) {
 }
 
 final _credentialKey = RegExp(
-  r'token|password|authorization',
+  r'token|password|authorization|secret|api[_-]?key|platform_id|url|^su$',
   caseSensitive: false,
 );
 final _embeddedCredential = RegExp(
-  r"""(?:token|password|authorization)[\\"'\s]*[:=]""",
+  r"""https?://|(?:token|password|authorization|secret|api[_-]?key|platform_id)[\\"'\s]*[:=]""",
   caseSensitive: false,
 );
 
@@ -233,6 +303,7 @@ dynamic _redact(dynamic value) {
 
 String _bodyForLog(String text) {
   if (text.isEmpty) return '(empty)';
+  if (text.length > 2048) return '(omitted, ${text.length} characters)';
   final value = _redact(_parseConfigJson(text));
   return value is String ? value : jsonEncode(value);
 }
